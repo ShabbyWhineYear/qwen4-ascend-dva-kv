@@ -111,6 +111,15 @@ if [[ "${USE_MTP}" == "1" ]]; then
   extra_args+=(--speculative-config "${spec_cfg}")
 fi
 
+# Normalize standard 7-tier OpenAI/Anthropic ReasoningEffort values to Qwen4 native 4-tier scale
+# (off / low / high / xhigh). Leave "none" unmapped here so vLLM sets enable_thinking=False
+# and Qwen4Renderer maps "none" -> "off" cleanly without triggering conflict thinking settings.
+DEFAULT_REASONING_EFFORT_MAP='{"minimal":"low","medium":"high","max":"xhigh"}'
+QWEN4_REASONING_EFFORT_MAP="${QWEN4_REASONING_EFFORT_MAP-$DEFAULT_REASONING_EFFORT_MAP}"
+if [[ -n "${QWEN4_REASONING_EFFORT_MAP}" ]]; then
+  extra_args+=(--reasoning-effort-map "${QWEN4_REASONING_EFFORT_MAP}")
+fi
+
 mem_args=(--gpu-memory-utilization "${GPU_MEM_UTIL}")
 if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
   if [[ "${QWEN4_QSA_DVA_HBM_BLOCKS:-0}" -gt 0 && -n "${QWEN4_QSA_DVA_KV_MEMORY_BYTES:-}" ]]; then

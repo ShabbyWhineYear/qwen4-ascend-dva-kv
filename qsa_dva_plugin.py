@@ -1473,6 +1473,117 @@ def _install_qsa_impl_patch() -> None:
     qsa_mod.AscendQSAImpl._dispatch_qsa = patched_dispatch_qsa
 
 
+_QWEN4_REASONING_EFFORT_ALIASES: dict[str, str] = {
+    "off": "off",
+    "none": "off",
+    "disabled": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+
+
+def _normalize_qwen4_reasoning_effort(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    return _QWEN4_REASONING_EFFORT_ALIASES.get(value.strip().lower(), value)
+
+
+def _install_qwen4_reasoning_effort_patch() -> None:
+    """Normalize standard cross-API ReasoningEffort values to Qwen4 native 4-tier scale.
+
+    vLLM exposes 7 standard effort levels (none/minimal/low/medium/high/xhigh/max) across
+    OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages, while Qwen4 native
+    Qwen4ChatEncoder accepts only (off/low/high/xhigh). Patch both Qwen4Renderer and
+    Qwen4Parser so top-level fields and chat_template_kwargs stay consistent across all APIs.
+    """
+    import dataclasses
+
+    renderer_modules = (
+        "vllm_ascend.patch.platform._qwen4_frontend",
+        "vllm.renderers.qwen4",
+    )
+    parser_modules = (
+        "vllm_ascend.patch.platform._qwen4_frontend",
+        "vllm.parser.qwen4",
+    )
+
+    patched_renderers = 0
+    for mod_name in renderer_modules:
+        try:
+            mod = __import__(mod_name, fromlist=["Qwen4Renderer"])
+        except ImportError:
+            continue
+        renderer_cls = getattr(mod, "Qwen4Renderer", None)
+        if renderer_cls is None or getattr(
+            renderer_cls._apply_chat_template, "_qsa_dva_effort_patched", False
+        ):
+            continue
+        orig_apply = renderer_cls._apply_chat_template
+
+        def _make_patched_apply(orig_fn):
+            def patched_apply_chat_template(self, conversation, params):
+                raw_kwargs = getattr(params, "chat_template_kwargs", None)
+                if isinstance(raw_kwargs, dict) and "reasoning_effort" in raw_kwargs:
+                    orig_effort = raw_kwargs.get("reasoning_effort")
+                    norm_effort = _normalize_qwen4_reasoning_effort(orig_effort)
+                    if norm_effort != orig_effort:
+                        new_kwargs = dict(raw_kwargs)
+                        new_kwargs["reasoning_effort"] = norm_effort
+                        params = dataclasses.replace(
+                            params, chat_template_kwargs=new_kwargs
+                        )
+                return orig_fn(self, conversation, params)
+
+            patched_apply_chat_template._qsa_dva_effort_patched = True  # type: ignore[attr-defined]
+            return patched_apply_chat_template
+
+        renderer_cls._apply_chat_template = _make_patched_apply(orig_apply)
+        patched_renderers += 1
+
+    patched_parsers = 0
+    for mod_name in parser_modules:
+        try:
+            mod = __import__(mod_name, fromlist=["Qwen4Parser"])
+        except ImportError:
+            continue
+        parser_cls = getattr(mod, "Qwen4Parser", None)
+        if parser_cls is None or getattr(
+            parser_cls.__init__, "_qsa_dva_effort_patched", False
+        ):
+            continue
+        orig_init = parser_cls.__init__
+
+        def _make_patched_init(orig_fn):
+            def patched_parser_init(self, tokenizer, tools=None, **kwargs):
+                raw_kwargs = kwargs.get("chat_template_kwargs")
+                if isinstance(raw_kwargs, dict) and "reasoning_effort" in raw_kwargs:
+                    orig_effort = raw_kwargs.get("reasoning_effort")
+                    norm_effort = _normalize_qwen4_reasoning_effort(orig_effort)
+                    if norm_effort != orig_effort:
+                        new_kwargs = dict(raw_kwargs)
+                        new_kwargs["reasoning_effort"] = norm_effort
+                        kwargs = dict(kwargs)
+                        kwargs["chat_template_kwargs"] = new_kwargs
+                return orig_fn(self, tokenizer, tools, **kwargs)
+
+            patched_parser_init._qsa_dva_effort_patched = True  # type: ignore[attr-defined]
+            return patched_parser_init
+
+        parser_cls.__init__ = _make_patched_init(orig_init)
+        patched_parsers += 1
+
+    if patched_renderers or patched_parsers:
+        logger.info_once(
+            "Installed Qwen4 reasoning_effort normalization patch (renderers=%d, parsers=%d)",
+            patched_renderers,
+            patched_parsers,
+        )
+
+
 def install_platform() -> None:
     global _INSTALLED_PLATFORM
     if _INSTALLED_PLATFORM or not is_enabled():
@@ -1480,6 +1591,7 @@ def install_platform() -> None:
     _INSTALLED_PLATFORM = True
     _install_cache_config_patch()
     _install_coordinator_patch()
+    _install_qwen4_reasoning_effort_patch()
     logger.info("Installed Qwen4 QSA Host-DRAM DVA platform patches (GB=%.1f, GDN_BLOCKS=%d)", dva_pool_gb(), gdn_hbm_blocks())
 
 
