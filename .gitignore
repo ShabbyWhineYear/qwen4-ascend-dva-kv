@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+*.so
+prebuilt/
+build/
+.DS_Store
