@@ -1,36 +1,40 @@
 #!/bin/bash
 # One-click Docker host launcher for Qwen4-35B-A3B (W4A8 / W4A8-Opt / BF16) with
-# v2 Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload & DFlash2 on Atlas 800I/T A2 (910B1-B4).
+# v3 Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload, DFlash2 & GDN RecoverSSM
+# on Atlas 800I/T A2 (910B1-B4).
 #
 # Quick start — Balanced (Pure BF16 bit-exact KV + MTP-3, 3.74M KV pool):
 #   MODEL_DIR=/data/models/Qwen4-35B-A3B-w4a8 bash scripts/start_docker.sh
 #
-# Quick start — Extreme Champion v3 (HYB_K4V4 + DFlash2-7 + BF16 SSM -> 103 tok/s, 779 tok/s @ C=32, 5.88M KV!):
+# Quick start — Extreme Champion v4 (HYB_K4V4 + DFlash2-7 + GDN RecoverSSM + Pure-Cube WY-Gram
+#   + 1024-tok ACLGraph -> 1,372.9 tok/s @ C=128, 262K 8,682 tok/s, 6.03M KV / 270K L1 HBM!):
 #   PRESET=extreme \
 #   MODEL_DIR=/data/models/Qwen4-35B-A3B-w4a8-opt \
 #   DFLASH_DIR=/data/models/Qwen4-35B-A3B-Dflash2 \
 #   bash scripts/start_docker.sh
 #
 # Key environment overrides:
-#   IMAGE=docker.cnb.cool/shabbywhineyear/buddhahouse/vllm-ascend:v0.34.0rc1-qwen4moe-dva-v2
-#   PRESET=balanced|extreme      # "balanced" (default, bit-exact BF16+MTP-3) or "extreme" (HYB_K4V4+DFlash2-7)
+#   IMAGE=docker.cnb.cool/shabbywhineyear/buddhahouse/vllm-ascend:v0.34.0rc1-qwen4moe-dva-v3
+#   PRESET=balanced|extreme      # "balanced" (default, bit-exact BF16+MTP-3) or "extreme" (Champion v4)
 #   NPU_DEVICES=0,1              # 2x 32GB (default), or 0 (1x 64GB), or 0,1,2,3 (4x 32GB/64GB)
 #   PORT=8000
 #   KV_MODE=0..6                 # 0=BF16, 1=INT8, 2=K8V4_TQ, 3=K4V4_TQ, 4=HYB_INT8, 5=HYB_K8V4, 6=HYB_K4V4
 #   SPEC_MODE=mtp|dflash|none    # Speculative decoding method
+#   USE_REPLAYSSM=0|1            # GDN RecoverSSM (--use-replayssm; default 1 in extreme, 0 in balanced)
+#   RECOVERSSM_CUBE_WY=0|1       # Ascend A2/A3 Pure-Cube WY-Gram verify fast path (default 1)
 #   DFLASH_DIR=/path/to/Dflash2  # Optional RadixArk/Qwen4-35B-A3B-Dflash2 directory
 #   MAMBA_SSM_DTYPE=auto|bfloat16
 #   DVA_OFFLOAD=1                # Set to 0 to disable DVA and run pure HBM
-#   DVA_GB=36                    # Host DRAM DVA budget per card (GiB)
-#   HBM_BLOCKS=auto              # L1 HBM hot KV blocks ("auto" or integer)
-#   GDN_BLOCKS=384|864           # Bounded GDN HBM blocks (preset-dependent if unset)
+#   DVA_GB=36                    # Host DRAM DVA budget per card (GiB; 24 is plenty for HYB_K4V4 6.03M!)
+#   HBM_BLOCKS=auto              # L1 HBM hot KV blocks ("auto" -> 352=~270K in extreme, 320 in balanced)
+#   GDN_BLOCKS=384|512|864       # Bounded GDN HBM blocks (512 supports 128+ running reqs with RecoverSSM!)
 #   AUTO_SETUP_HUGEPAGES=1       # Auto-provision 2MB kernel HugePages when running as root
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-IMAGE="${IMAGE:-docker.cnb.cool/shabbywhineyear/buddhahouse/vllm-ascend:v0.34.0rc1-qwen4moe-dva-v2}"
+IMAGE="${IMAGE:-docker.cnb.cool/shabbywhineyear/buddhahouse/vllm-ascend:v0.34.0rc1-qwen4moe-dva-v3}"
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4_35b_a3b_dva}"
 PRESET="${PRESET:-balanced}"
 MODEL_DIR="${MODEL_DIR:-/data/models/Qwen4-35B-A3B-w4a8}"
@@ -116,6 +120,8 @@ OPT_ENVS=()
 [[ -n "${USE_MTP:-}" ]] && OPT_ENVS+=(--env QWEN4_USE_MTP="${USE_MTP}")
 [[ -n "${SPEC_MODE:-}" ]] && OPT_ENVS+=(--env QWEN4_SPEC_MODE="${SPEC_MODE}")
 [[ -n "${SPECULATIVE_TOKENS:-}" ]] && OPT_ENVS+=(--env QWEN4_SPECULATIVE_TOKENS="${SPECULATIVE_TOKENS}")
+[[ -n "${USE_REPLAYSSM:-}" ]] && OPT_ENVS+=(--env QWEN4_USE_REPLAYSSM="${USE_REPLAYSSM}")
+[[ -n "${RECOVERSSM_CUBE_WY:-}" ]] && OPT_ENVS+=(--env ASCEND_RECOVERSSM_CUBE_WY="${RECOVERSSM_CUBE_WY}")
 [[ -n "${MAMBA_SSM_DTYPE:-}" ]] && OPT_ENVS+=(--env QWEN4_MAMBA_SSM_DTYPE="${MAMBA_SSM_DTYPE}")
 [[ -n "${KV_MODE:-}" ]] && OPT_ENVS+=(--env QWEN4_QSA_KV_MODE="${KV_MODE}")
 [[ -n "${GDN_BLOCKS:-}" ]] && OPT_ENVS+=(--env QWEN4_QSA_DVA_GDN_BLOCKS="${GDN_BLOCKS}")

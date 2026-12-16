@@ -249,15 +249,21 @@ def scratch_pages_per_row() -> int:
     return 17  # 17 * 128 = 2176 tokens >= 2048 + 3 residual
 
 
-def _compact_gdn_layout(layout) -> tuple[int, int, int]:
-    """Return (r1_off, r2_off, gdn_page_bytes) without r0 dead padding."""
+def _compact_gdn_layout(layout) -> tuple[int, int, int, int]:
+    """Return (r1_off, r2_off, r3_off, gdn_page_bytes) without r0 dead padding."""
     r1 = layout.region("r1")
     r2 = layout.region("r2")
+    r3 = next((reg for reg in layout.regions if reg.name == "r3"), None)
     align = max(512, int(getattr(layout, "alignment", 512)))
     r1_off = 0
     r2_off = round_up(int(r1.page_size_bytes), align)
-    gdn_page_bytes = round_up(r2_off + int(r2.page_size_bytes), align)
-    return r1_off, r2_off, gdn_page_bytes
+    if r3 is not None:
+        r3_off = round_up(r2_off + int(r2.page_size_bytes), align)
+        gdn_page_bytes = round_up(r3_off + int(r3.page_size_bytes), align)
+    else:
+        r3_off = -1
+        gdn_page_bytes = round_up(r2_off + int(r2.page_size_bytes), align)
+    return r1_off, r2_off, r3_off, gdn_page_bytes
 
 
 def _draft_swa_page_bytes(owner: Any) -> int:
@@ -427,7 +433,7 @@ def _install_cache_config_patch() -> None:
         eff_dva_blocks = max(0, num_blocks - eff_l1_blocks)
 
         if log_summary:
-            _, _, gdn_page_b = _compact_gdn_layout(layout1)
+            _, _, _, gdn_page_b = _compact_gdn_layout(layout1)
             dva_gib = (eff_dva_blocks * dva_per_block) / (1024 ** 3)
             l1_gib = (eff_l1_blocks * l1_per_block) / (1024 ** 3)
             r45_gib = (num_blocks * layout1.slot_count * (r4_p + r5_p)) / (1024 ** 3)
@@ -568,7 +574,7 @@ def _install_cache_config_patch() -> None:
         req_l1_blocks = hbm_l1_blocks()
         l1_hbm_bytes = req_l1_blocks * l1_per_block
 
-        _, _, gdn_page_b = _compact_gdn_layout(layout1)
+        _, _, _, gdn_page_b = _compact_gdn_layout(layout1)
         fixed_hbm = (
             gdn_slot_count * gdn_blocks * gdn_page_b
             + ple_per_block * ple_blocks
@@ -1070,8 +1076,8 @@ def _install_attn_utils_patch() -> None:
             qwen4_layout.slot_count * r45_slot_stride, alignment, device
         )
 
-        # 4. Compact HBM allocation for GDN (r1 + r2) bounded to eff_gdn_blocks (zero r0 dead padding!)
-        gdn_r1_off, gdn_r2_off, gdn_page_bytes = _compact_gdn_layout(qwen4_layout)
+        # 4. Compact HBM allocation for GDN (r1 + r2 [+ r3]) bounded to eff_gdn_blocks (zero r0 dead padding!)
+        gdn_r1_off, gdn_r2_off, gdn_r3_off, gdn_page_bytes = _compact_gdn_layout(qwen4_layout)
         gdn_group_counts = Counter(o.group_id for o in qwen4_layout.owners if o.role == cc.GDN)
         gdn_slot_count = max(gdn_group_counts.values(), default=0)
         gdn_slot_stride = round_up(eff_gdn_blocks * gdn_page_bytes, qwen4_layout.alignment)
@@ -1136,6 +1142,7 @@ def _install_attn_utils_patch() -> None:
                     "offset": owner.slot * gdn_slot_stride,
                     "r1_off": gdn_r1_off,
                     "r2_off": gdn_r2_off,
+                    "r3_off": gdn_r3_off,
                     "block_stride": gdn_page_bytes,
                     "num_blocks": eff_gdn_blocks,
                 }
@@ -1331,6 +1338,11 @@ def _install_attn_utils_patch() -> None:
                     ).transpose(1, 2)
                 elif role == cc.GDN:
                     assert isinstance(kv_cache_spec, MambaSpec)
+                    gdn_offs = (
+                        (meta["r1_off"], meta["r2_off"], meta["r3_off"])
+                        if len(kv_cache_spec.shapes) == 3
+                        else (meta["r1_off"], meta["r2_off"])
+                    )
                     kv_caches[layer_name] = [
                         cc.make_slab_view(
                             raw_slab,
@@ -1343,7 +1355,7 @@ def _install_attn_utils_patch() -> None:
                         for shape, dtype, off in zip(
                             kv_cache_spec.shapes,
                             kv_cache_spec.dtypes,
-                            (meta["r1_off"], meta["r2_off"]),
+                            gdn_offs,
                         )
                     ]
                 elif role == cc.PLE:
@@ -1423,7 +1435,8 @@ def _install_input_adapter_patch() -> None:
             return orig_prepare_gbsa(self, layer, main, raw, full_graph=full_graph, prepared_this_step=prepared_this_step)
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
-        if rows == 0 or rows > max_scratch_rows():
+        chunk_rows = max_scratch_rows()
+        if rows == 0 or (not full_graph and rows > chunk_rows):
             main.qsa_gbsa_metadata = None
             return
         requests = int(raw.seq_lens.shape[0])
@@ -1447,6 +1460,7 @@ def _install_input_adapter_patch() -> None:
             requests,
             rows,
             sppr,
+            chunk_rows,
             ia_mod._tensor_storage_signature(raw.token_to_req[:rows]),
             ia_mod._tensor_storage_signature(positions),
             ia_mod._tensor_storage_signature(raw.seq_lens),
@@ -1455,30 +1469,42 @@ def _install_input_adapter_patch() -> None:
         if prepared is not None:
             main.qsa_gbsa_metadata = prepared
             return
-        sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        sparse_idx = torch.zeros((num_kv_heads, rows, max_groups), dtype=torch.int32, device=positions.device)
-        cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
-        generated = generic_block_sparse_attention_metadata(
-            sparse_idx,
-            sparse_count,
-            int(layer.num_heads),
-            num_kv_heads,
-            int(layer.head_dim),
-            [1, 4],
-            max_seqlen_q=1,
-            max_seqlen_kv=int(sppr * 128),
-            cu_seqlens_q=cu_q,
-            seqused_kv=sc_visible,
-            layout_q="TND",
-            layout_kv="PA_BBND",
-            layout_sparse_pattern=4,
-            mask_mode=1,
-            quant_mode=0,
-            softmax_precision=0,
-            residual_block_mode=1,
-            is_consistent_topk=False,
-        )
-        main.qsa_gbsa_metadata = self._persistent_metadata(signature, generated)
+
+        def _build_gbsa_chunk(c_counts, c_visible, c_sig):
+            c_rows = int(c_counts.shape[0])
+            sparse_count = c_counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+            sparse_idx = torch.zeros((num_kv_heads, c_rows, max_groups), dtype=torch.int32, device=positions.device)
+            cu_q = torch.arange(c_rows + 1, dtype=torch.int64, device=positions.device)
+            generated = generic_block_sparse_attention_metadata(
+                sparse_idx,
+                sparse_count,
+                int(layer.num_heads),
+                num_kv_heads,
+                int(layer.head_dim),
+                [1, 4],
+                max_seqlen_q=1,
+                max_seqlen_kv=int(sppr * 128),
+                cu_seqlens_q=cu_q,
+                seqused_kv=c_visible,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                layout_sparse_pattern=4,
+                mask_mode=1,
+                quant_mode=0,
+                softmax_precision=0,
+                residual_block_mode=1,
+                is_consistent_topk=False,
+            )
+            return self._persistent_metadata(c_sig, generated)
+
+        if rows <= chunk_rows:
+            main.qsa_gbsa_metadata = _build_gbsa_chunk(counts, sc_visible, signature)
+        else:
+            chunks = []
+            for ci, s in enumerate(range(0, rows, chunk_rows)):
+                e = min(s + chunk_rows, rows)
+                chunks.append(_build_gbsa_chunk(counts[s:e], sc_visible[s:e], (*signature, ci)))
+            main.qsa_gbsa_metadata = tuple(chunks)
         prepared_this_step[signature] = main.qsa_gbsa_metadata
 
     ia_mod.Qwen4ExpPreparedInputAdapter._prepare_gbsa = patched_prepare_gbsa
@@ -1589,9 +1615,11 @@ def _install_qsa_impl_patch() -> None:
             )
             output.copy_(result)
             return output
-        # Eager chunk fallback for oversized non-graph batches (> max_scratch_rows)
-        for s in range(0, T, scratch.max_rows):
+        # Chunked decode path for batches > max_scratch_rows (ACLGraph-safe via tuple prepared_metadata!)
+        meta_chunks = prepared_metadata if isinstance(prepared_metadata, tuple) else None
+        for ci, s in enumerate(range(0, T, scratch.max_rows)):
             e = min(s + scratch.max_rows, T)
+            c_meta = meta_chunks[ci] if (meta_chunks is not None and ci < len(meta_chunks)) else None
             _run_dva_decode_span(
                 info,
                 scratch,
@@ -1602,7 +1630,7 @@ def _install_qsa_impl_patch() -> None:
                 logical_positions[s:e],
                 seq_lens,
                 output[s:e],
-                prepared_metadata=None,
+                prepared_metadata=c_meta,
             )
         return output
 

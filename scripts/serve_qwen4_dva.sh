@@ -1,11 +1,14 @@
 #!/bin/bash
 # Universal in-container vLLM launcher for Qwen4-35B-A3B (W4A8 / W4A8+W8A8-GDN / BF16)
-# with v2 Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload & DFlash2 on Atlas 800I/T A2 (910B1-B4).
+# with v3 Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload, DFlash2 & GDN RecoverSSM
+# on Atlas 800I/T A2 (910B1-B4).
 #
 # Presets (QWEN4_PRESET):
 #   balanced (default): Pure BF16 KV (kv_mode=0, 100% bit-exact) + MTP-3 (v1 backward-compatible)
-#   extreme           : Champion v3 — HYB_K4V4 (kv_mode=6: Zero-Copy BF16 L1 + WHT-32 4-bit L2 3.20x)
-#                       + BF16 GDN SSM + GDN[864] (36 running reqs) + batch=8192 + max_num_seqs=128
+#   extreme           : Champion v4 — HYB_K4V4 (kv_mode=6: Zero-Copy BF16 L1 270K + WHT-32 4-bit L2 3.20x)
+#                       + GDN RecoverSSM (--use-replayssm) + Pure-Cube WY-Gram verify + Dual-Track Align
+#                       + Chunked 1024-tok ACLGraph GBSA (C=128 full running!) + BF16 GDN SSM
+#                       + GDN[512] + PLE[512] + DraftSWA[1024] + batch=8192 + max_num_seqs=128
 #                       + DFlash2-7 (when QWEN4_DFLASH_PATH is set)
 set -euo pipefail
 
@@ -38,13 +41,15 @@ if [[ "${PRESET}" == "extreme" ]]; then
   MAX_NUM_BATCHED_TOKENS="${QWEN4_MAX_NUM_BATCHED_TOKENS:-8192}"
   GPU_MEM_UTIL="${QWEN4_GPU_MEM_UTIL:-0.92}"
   MAMBA_SSM_DTYPE="${QWEN4_MAMBA_SSM_DTYPE:-bfloat16}"
+  USE_REPLAYSSM="${QWEN4_USE_REPLAYSSM:-1}"
+  export ASCEND_RECOVERSSM_CUBE_WY="${ASCEND_RECOVERSSM_CUBE_WY:-1}"
   export QWEN4_QSA_KV_MODE="${QWEN4_QSA_KV_MODE:-6}"
-  export QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-864}"
-  export QWEN4_QSA_DVA_PLE_BLOCKS="${QWEN4_QSA_DVA_PLE_BLOCKS:-1024}"
-  export QWEN4_QSA_DVA_DRAFT_BLOCKS="${QWEN4_QSA_DVA_DRAFT_BLOCKS:-1536}"
-  export QWEN4_QSA_DVA_SCRATCH_ROWS="${QWEN4_QSA_DVA_SCRATCH_ROWS:-320}"
-  export QWEN4_QSA_DVA_SCRATCH_MB="${QWEN4_QSA_DVA_SCRATCH_MB:-768}"
-  CUDAGRAPH_SIZES="${QWEN4_CUDAGRAPH_SIZES:-[1,2,4,8,16,24,32,48,64,96,128,192,256,320]}"
+  export QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-$([[ "${USE_REPLAYSSM}" == "1" ]] && echo 512 || echo 864)}"
+  export QWEN4_QSA_DVA_PLE_BLOCKS="${QWEN4_QSA_DVA_PLE_BLOCKS:-512}"
+  export QWEN4_QSA_DVA_DRAFT_BLOCKS="${QWEN4_QSA_DVA_DRAFT_BLOCKS:-1024}"
+  export QWEN4_QSA_DVA_SCRATCH_ROWS="${QWEN4_QSA_DVA_SCRATCH_ROWS:-256}"
+  export QWEN4_QSA_DVA_SCRATCH_MB="${QWEN4_QSA_DVA_SCRATCH_MB:-640}"
+  CUDAGRAPH_SIZES="${QWEN4_CUDAGRAPH_SIZES:-[1,2,4,8,16,32,64,128,256,384,512,768,1024]}"
   if [[ -n "${DFLASH_PATH}" && -d "${DFLASH_PATH}" ]]; then
     SPEC_MODE="${QWEN4_SPEC_MODE:-dflash}"
     SPECULATIVE_TOKENS="${QWEN4_SPECULATIVE_TOKENS:-7}"
@@ -57,6 +62,7 @@ else
   MAX_NUM_BATCHED_TOKENS="${QWEN4_MAX_NUM_BATCHED_TOKENS:-4096}"
   GPU_MEM_UTIL="${QWEN4_GPU_MEM_UTIL:-0.90}"
   MAMBA_SSM_DTYPE="${QWEN4_MAMBA_SSM_DTYPE:-auto}"
+  USE_REPLAYSSM="${QWEN4_USE_REPLAYSSM:-0}"
   export QWEN4_QSA_KV_MODE="${QWEN4_QSA_KV_MODE:-0}"
   export QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-384}"
   export QWEN4_QSA_DVA_PLE_BLOCKS="${QWEN4_QSA_DVA_PLE_BLOCKS:-1024}"
@@ -110,10 +116,15 @@ if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
     if [[ "${PRESET}" == "extreme" ]]; then
       if [[ "${HBM_GIB}" == "32" ]]; then
         if [[ "${QUANTIZATION}" != "none" && "${TP_SIZE}" -le 2 ]]; then
-          QWEN4_QSA_DVA_HBM_BLOCKS=192      # 1.41 GiB/card (~147K zero-copy BF16 L1 + ~5.74M L2 WHT-4b!)
-          [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=12348030976  # 11.5 GiB
+          if [[ "${USE_REPLAYSSM}" == "1" ]]; then
+            QWEN4_QSA_DVA_HBM_BLOCKS=352    # 2.58 GiB/card (~270K zero-copy BF16 L1 covering 262K + ~5.76M L2 WHT-4b!)
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=11811160064  # 11.0 GiB
+          else
+            QWEN4_QSA_DVA_HBM_BLOCKS=192    # 1.41 GiB/card (~147K zero-copy BF16 L1 + ~5.74M L2 WHT-4b)
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=12348030976  # 11.5 GiB
+          fi
         elif [[ "${QUANTIZATION}" != "none" ]]; then
-          QWEN4_QSA_DVA_HBM_BLOCKS=512
+          QWEN4_QSA_DVA_HBM_BLOCKS=768
           [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=17179869184  # 16.0 GiB
         else
           QWEN4_QSA_DVA_HBM_BLOCKS=0
@@ -171,7 +182,7 @@ if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
     QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
   fi
   export QWEN4_QSA_DVA_HBM_BLOCKS QWEN4_QSA_DVA_GDN_BLOCKS QWEN4_QSA_DVA_KV_MEMORY_BYTES
-  echo "[serve_qwen4_dva] preset=${PRESET}, ${HBM_GIB}GB/card, TP=${TP_SIZE}, quant=${QUANTIZATION}, kv_mode=${QWEN4_QSA_KV_MODE}, spec=${SPEC_MODE}:${SPECULATIVE_TOKENS}, ssm=${MAMBA_SSM_DTYPE} -> L1=${QWEN4_QSA_DVA_HBM_BLOCKS}, L2=${QWEN4_QSA_DVA_GB}GB/card, GDN=${QWEN4_QSA_DVA_GDN_BLOCKS}, scratch=${QWEN4_QSA_DVA_SCRATCH_ROWS}, KV_BYTES=${QWEN4_QSA_DVA_KV_MEMORY_BYTES:-profiling}"
+  echo "[serve_qwen4_dva] preset=${PRESET}, ${HBM_GIB}GB/card, TP=${TP_SIZE}, quant=${QUANTIZATION}, kv_mode=${QWEN4_QSA_KV_MODE}, spec=${SPEC_MODE}:${SPECULATIVE_TOKENS}, replayssm=${USE_REPLAYSSM}, ssm=${MAMBA_SSM_DTYPE} -> L1=${QWEN4_QSA_DVA_HBM_BLOCKS}, L2=${QWEN4_QSA_DVA_GB}GB/card, GDN=${QWEN4_QSA_DVA_GDN_BLOCKS}, scratch=${QWEN4_QSA_DVA_SCRATCH_ROWS}, KV_BYTES=${QWEN4_QSA_DVA_KV_MEMORY_BYTES:-profiling}"
 fi
 
 read -r -a SERVED_NAME_ARGS <<< "${SERVED_MODEL_NAME}"
@@ -193,6 +204,9 @@ if [[ "${SPEC_MODE}" == "dflash" ]]; then
 elif [[ "${SPEC_MODE}" == "mtp" ]]; then
   spec_cfg=$(printf '{"method":"mtp","num_speculative_tokens":%s}' "${SPECULATIVE_TOKENS}")
   extra_args+=(--speculative-config "${spec_cfg}")
+fi
+if [[ "${USE_REPLAYSSM}" == "1" && "${SPEC_MODE}" != "none" ]]; then
+  extra_args+=(--use-replayssm)
 fi
 if [[ -n "${MAMBA_SSM_DTYPE}" && "${MAMBA_SSM_DTYPE}" != "auto" ]]; then
   extra_args+=(--mamba-ssm-cache-dtype "${MAMBA_SSM_DTYPE}")
