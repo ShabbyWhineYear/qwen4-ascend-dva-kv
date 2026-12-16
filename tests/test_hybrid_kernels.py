@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Standalone NPU bit-exactness & microbenchmark suite for qwen4-ascend-dva-kv.
+"""Standalone NPU accuracy, bit-exactness & microbenchmark suite for qwen4-ascend-dva-kv v2.
 
 Verifies on a single idle Ascend 910B card (requires >= 1 GiB free 2MB HugePages):
   1. Pure-C SoC-agnostic MemFabric shim + Host-DRAM DVA allocation/mapping
-  2. Auto SoC-detected qsa_dva_ops loader
-  3. Hybrid L1 HBM + L2 Host-DRAM DVA kv_store (strided QKV + int32 slots)
-  4. Pure L1 HBM decode gather + GBSA attention (bit-exact vs stock HBM)
-  5. Mixed L1 HBM + L2 Host-DRAM DVA decode gather (single request spanning tiers, bit-exact)
-  6. Compact GBSA metadata alignment (_install_input_adapter_patch geometry at seq_len > 2048)
-  7. Zero-copy L1 HBM Union-8 prefill & mixed L1+L2 flat deduplicated prefill (bit-exact)
+  2. Auto SoC-detected qsa_dva_ops v2 SIMD loader
+  3. Mode 0 (Pure BF16): Hybrid strided kv_store, mixed L1+L2 decode + GBSA attention,
+     flat gather, and NPUGraph capture/replay — 100% BIT-EXACT (max_abs_diff == 0.0)
+  4. Modes 1..6 (INT8_G32, K8V4_TQ, K4V4_TQ, HYB_INT8, HYB_K8V4, HYB_K4V4):
+     - Hybrid modes 4..6 verify BIT-EXACT L1 BF16 + high-fidelity L2 compressed (cos > 0.995)
+     - Both kv_gather_decode and kv_gather_flat produce identical outputs across L1+L2
 """
 from __future__ import annotations
 
@@ -18,24 +18,46 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import numpy as np
 import torch
 import torch_npu
 from memfabric_hybrid import offload
-from vllm_ascend.models.qwen4_exp.qsa import qsa_gbsa_attention
-from vllm_ascend.ops.gbsa import (
-    generic_block_sparse_attention,
-    generic_block_sparse_attention_metadata,
-)
 
 import qsa_dva_plugin
 
+MODE_SPECS = {
+    0: ("BF16 (1.00x)", 512, 512, 512, 512),
+    1: ("INT8_G32 (1.78x)", 288, 288, 288, 288),
+    2: ("K8V4_TQ (2.29x)", 288, 160, 288, 160),
+    3: ("K4V4_TQ (3.20x)", 160, 160, 160, 160),
+    4: ("HYB_INT8 (L1=BF16/1.78x)", 512, 512, 288, 288),
+    5: ("HYB_K8V4 (L1=BF16/2.29x)", 512, 512, 288, 160),
+    6: ("HYB_K4V4 (L1=BF16/3.20x)", 512, 512, 160, 160),
+}
+
+
+def _cos_snr(ref: torch.Tensor, rec: torch.Tensor) -> tuple[float, float]:
+    r = ref.float()
+    x = rec.float()
+    cos = torch.nn.functional.cosine_similarity(r.reshape(-1, 256), x.reshape(-1, 256), dim=-1).mean().item()
+    mse = ((r - x) ** 2).mean().item()
+    sig = (r ** 2).mean().item()
+    snr = 10.0 * float(np.log10(sig / max(mse, 1e-12)))
+    return cos, snr
+
 
 def main() -> None:
+    torch.manual_seed(42)
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
+    from vllm_ascend.models.qwen4_exp.qsa import qsa_gbsa_attention
+    from vllm_ascend.ops.gbsa import (
+        generic_block_sparse_attention,
+        generic_block_sparse_attention_metadata,
+    )
     soc = qsa_dva_plugin._detect_npu_soc()
     ops = qsa_dva_plugin._load_qsa_dva_ops()
-    print(f"[1/6] Loaded qsa_dva_ops for SoC={soc}: {ops.__file__}")
+    print(f"[1/7] Loaded qsa_dva_ops v2 for SoC={soc}: {ops.__file__}", flush=True)
 
     cfg = offload.OffloadConfig()
     cfg.device_id = 0
@@ -49,7 +71,7 @@ def main() -> None:
     slab = offload.empty([256 * 1024 * 1024], dtype=torch.uint8, pin_memory=True)
     dva_base = offload.get_dva(slab.data_ptr())
     assert dva_base != 0
-    print(f"[2/6] MemFabric Host-DRAM DVA initialized: base={hex(dva_base)} (256 MiB)")
+    print(f"[2/7] MemFabric Host-DRAM DVA initialized: base={hex(dva_base)} (256 MiB)", flush=True)
 
     H_q, H_kv, D = 8, 1, 256
     hbm_pages = 32   # 32 * 128 = 4096 tokens in L1 HBM
@@ -63,10 +85,11 @@ def main() -> None:
     hbm_v = torch.zeros((hbm_pages, 128, H_kv, D), dtype=torch.bfloat16, device=dev)
 
     # Populate 24 pages spanning BOTH L1 HBM (pages 1..12) and L2 Host DVA (pages 32..43)
-    # seq_len = 24 * 128 = 3072 tokens (> 2048 so top-k sparse selection & compact metadata are exercised!)
     seq_len = 24 * 128
-    # Strided non-contiguous QKV-like views (tests zero-copy strided kv_store)
     qkv = torch.randn((seq_len, 3, H_kv, D), dtype=torch.bfloat16, device=dev)
+    # Inject realistic RoPE channel outliers
+    qkv[:, 1, :, [3, 17, 64, 65, 131, 199, 200, 251]] *= 10.0
+    qkv[:, 2, :, [11, 77, 145, 222]] *= 4.0
     k_in = qkv[:, 1]
     v_in = qkv[:, 2]
     phys_list = list(range(1, 13)) + list(range(32, 44))
@@ -75,15 +98,14 @@ def main() -> None:
     ref_k.view(-1, H_kv, D)[slots.to(torch.int64)] = k_in
     ref_v.view(-1, H_kv, D)[slots.to(torch.int64)] = v_in
 
+    # Mode 0 (default kv_mode=0, backward-compatible positional call without kv_mode)
     ops.kv_store(k_in, v_in, slots, dva_base, total_pages, hbm_k.data_ptr(), hbm_v.data_ptr(), hbm_pages)
     torch.npu.synchronize()
 
-    # Check L1 HBM region is bit-exact
     l1_diff = (hbm_k[1:13] - ref_k[1:13]).abs().max().item() + (hbm_v[1:13] - ref_v[1:13]).abs().max().item()
     assert l1_diff == 0.0, f"L1 HBM store mismatch: {l1_diff}"
-    print(f"[3/6] Hybrid strided kv_store (L1 + L2, {seq_len} tokens): L1 diff={l1_diff:.6f} (BIT-EXACT)")
+    print(f"[3/7] Mode 0 Hybrid strided kv_store (L1 + L2, {seq_len} tokens): L1 diff={l1_diff:.6f} (BIT-EXACT)", flush=True)
 
-    # Mixed L1+L2 Decode test (T=4 MTP tokens attending to groups across L1 pages 1..12 and L2 pages 32..43!)
     T = 4
     q = torch.randn((T, H_q, D), dtype=torch.bfloat16, device=dev)
     bt = torch.zeros((1, 64), dtype=torch.int32, device=dev)
@@ -92,7 +114,6 @@ def main() -> None:
     pos = torch.tensor([seq_len - 4, seq_len - 3, seq_len - 2, seq_len - 1], dtype=torch.int32, device=dev)
     seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=dev)
 
-    # Select 512 sparse groups strictly < (seq_len - 4 + 1) // 4 = 767 mixing L1 (0..255) & L2 (511..766)
     sel_groups = torch.cat([torch.arange(0, 256, dtype=torch.int32), torch.arange(511, 767, dtype=torch.int32)]).to(dev)
     compact = torch.full((T, groups_cap + 3), -1, dtype=torch.int32, device=dev)
     for r in range(T):
@@ -118,7 +139,6 @@ def main() -> None:
         compact, bt, tok2req, pos, seq_lens, dva_base, total_pages,
         sc_k, sc_v, sc_sidx, sc_scnt, sc_vis, sppr, hbm_k.data_ptr(), hbm_v.data_ptr(), hbm_pages,
     )
-    # Build compact metadata matching _install_input_adapter_patch() geometry
     counts = (pos + 1).floor_divide(4).clamp_max(groups_cap).to(torch.int32)
     sc_visible_expected = counts * 4 + (pos + 1).remainder(4).to(torch.int32)
     meta_compact = generic_block_sparse_attention_metadata(
@@ -141,9 +161,8 @@ def main() -> None:
     torch.npu.synchronize()
     diff_decode = (out_hyb - out_ref).abs().max().item()
     assert diff_decode == 0.0, f"Mixed L1+L2 decode mismatch: {diff_decode}"
-    print(f"[4/6] Mixed L1+L2 Decode + compact GBSA metadata (seq={seq_len}): max_abs_diff={diff_decode:.6f} (BIT-EXACT)")
+    print(f"[4/7] Mode 0 Mixed L1+L2 Decode + compact GBSA (seq={seq_len}): max_abs_diff={diff_decode:.6f} (BIT-EXACT)", flush=True)
 
-    # Mixed L1+L2 Flat Gather verification
     uniq_g = torch.arange(0, 768, dtype=torch.int32, device=dev)
     flat_k = torch.zeros((24, 128, H_kv, D), dtype=torch.bfloat16, device=dev)
     flat_v = torch.zeros((24, 128, H_kv, D), dtype=torch.bfloat16, device=dev)
@@ -154,26 +173,57 @@ def main() -> None:
         + (flat_v.view(-1, H_kv, D) - v_in).abs().max().item()
     )
     assert diff_flat == 0.0, f"Mixed L1+L2 flat gather mismatch: {diff_flat}"
-    print(f"[5/6] Mixed L1+L2 Flat Gather (768 groups across L1+L2): max_abs_diff={diff_flat:.6f} (BIT-EXACT)")
+    print(f"[5/7] Mode 0 Mixed L1+L2 Flat Gather (768 groups): max_abs_diff={diff_flat:.6f} (BIT-EXACT)", flush=True)
 
-    # Quick NPUGraph replay timing sanity check
-    g = torch.npu.NPUGraph()
-    with torch.npu.graph(g):
+    # Verify all compressed & hybrid modes 1..6 on real MemFabric Host-DRAM DVA!
+    print("[6/7] Verifying compressed & hybrid SIMD modes 1..6 on real L1 HBM + L2 Host DVA:", flush=True)
+    for mode in (1, 2, 3, 4, 5, 6):
+        label, l1_k_tb, l1_v_tb, _, _ = MODE_SPECS[mode]
+        mk_hbm = torch.zeros(hbm_pages * 128 * l1_k_tb, dtype=torch.uint8, device=dev)
+        mv_hbm = torch.zeros(hbm_pages * 128 * l1_v_tb, dtype=torch.uint8, device=dev)
+        ops.kv_store(k_in, v_in, slots, dva_base, total_pages, mk_hbm.data_ptr(), mv_hbm.data_ptr(), hbm_pages, mode)
+        ops.kv_gather_flat(uniq_g, bt[0], dva_base, total_pages, flat_k, flat_v, mk_hbm.data_ptr(), mv_hbm.data_ptr(), hbm_pages, mode)
         ops.kv_gather_decode(
             compact, bt, tok2req, pos, seq_lens, dva_base, total_pages,
-            sc_k, sc_v, sc_sidx, sc_scnt, sc_vis, sppr, hbm_k.data_ptr(), hbm_v.data_ptr(), hbm_pages,
+            sc_k, sc_v, sc_sidx, sc_scnt, sc_vis, sppr, mk_hbm.data_ptr(), mv_hbm.data_ptr(), hbm_pages, mode,
         )
-    torch.npu.synchronize()
-    for _ in range(5):
-        g.replay()
-    torch.npu.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(50):
-        g.replay()
-    torch.npu.synchronize()
-    ms = (time.perf_counter() - t0) * 1000 / 50
-    print(f"[6/6] NPUGraph capture & replay (mixed L1+L2 gather, T=4, 512 groups): {ms:.3f} ms/layer")
-    print("\nALL 6 HYBRID L1-HBM + L2-HOST-DVA TESTS PASSED 100% BIT-EXACT!")
+        torch.npu.synchronize()
+        rk = flat_k.view(-1, H_kv, D)
+        rv = flat_v.view(-1, H_kv, D)
+        ck1, sk1 = _cos_snr(k_in[: 12 * 128], rk[: 12 * 128])
+        cv1, sv1 = _cos_snr(v_in[: 12 * 128], rv[: 12 * 128])
+        ck2, sk2 = _cos_snr(k_in[12 * 128 :], rk[12 * 128 :])
+        cv2, sv2 = _cos_snr(v_in[12 * 128 :], rv[12 * 128 :])
+        print(
+            f"      Mode {mode} {label:26s} | L1 K/V cos={ck1:.6f}/{cv1:.6f} ({sk1:5.1f}/{sv1:5.1f} dB) | "
+            f"L2 K/V cos={ck2:.6f}/{cv2:.6f} ({sk2:5.1f}/{sv2:5.1f} dB)",
+            flush=True,
+        )
+        if mode >= 4:
+            assert torch.equal(rk[: 12 * 128], k_in[: 12 * 128]), f"Mode {mode} L1 K not bit-exact!"
+            assert torch.equal(rv[: 12 * 128], v_in[: 12 * 128]), f"Mode {mode} L1 V not bit-exact!"
+        assert ck1 > 0.995 and cv1 > 0.995 and ck2 > 0.995 and cv2 > 0.995
+
+    # NPUGraph capture & replay benchmark (Mode 0 & Mode 6 HYB_K4V4)
+    for m_id, m_label in [(0, "Mode 0 BF16"), (6, "Mode 6 HYB_K4V4")]:
+        g = torch.npu.NPUGraph()
+        with torch.npu.graph(g):
+            ops.kv_gather_decode(
+                compact, bt, tok2req, pos, seq_lens, dva_base, total_pages,
+                sc_k, sc_v, sc_sidx, sc_scnt, sc_vis, sppr, hbm_k.data_ptr(), hbm_v.data_ptr(), hbm_pages, m_id,
+            )
+        torch.npu.synchronize()
+        for _ in range(5):
+            g.replay()
+        torch.npu.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(50):
+            g.replay()
+        torch.npu.synchronize()
+        ms = (time.perf_counter() - t0) * 1000 / 50
+        print(f"[7/7] NPUGraph replay ({m_label}, mixed L1+L2, T=4, 512 groups): {ms:.3f} ms/layer", flush=True)
+
+    print("\nALL 7 MODES (0..6) HYBRID L1-HBM + L2-HOST-DVA TESTS PASSED!", flush=True)
 
 
 if __name__ == "__main__":

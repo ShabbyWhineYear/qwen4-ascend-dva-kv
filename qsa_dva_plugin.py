@@ -1,16 +1,24 @@
-"""Qwen4 QSA Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload plugin for vLLM-Ascend.
+"""Qwen4 QSA Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload v2 plugin for vLLM-Ascend.
 
 Inspired by MiniMax-AI/MFlashKV (https://github.com/MiniMax-AI/MFlashKV), adapted for
 Huawei Atlas 800I/T A2 (Ascend 910B1 / 910B2 / 910B2C / 910B3 / 910B4 / 910B4-1) and A3.
 
 Activated strictly when env var QWEN4_QSA_DVA_OFFLOAD=1 (complete no-op when 0/unset).
-Keeps QSA_COMPRESSED/QSA_RAW indexers, a bounded GDN/PLE pool, and an L1 hot KV tier
-in NPU HBM while spilling cold QSA_MAIN BF16 K/V blocks into MemFabric Host-DRAM mapped
-directly into the NPU AIV address space (DVA).
-
-Custom AscendC AIV kernels (qsa_dva_ops) execute direct hybrid L1-HBM / L2-Host-DVA
-store and top-k sparse gather inside FULL_DECODE_ONLY ACLGraph with zero CPU sync,
-zero-copy L1 HBM prefill fast path, and 100% bit-exact BF16 fidelity.
+v2 upgrades v1 with:
+  1. Custom pure-vector SIMD AscendC kernels (qsa_dva_ops, auto-loaded per SoC):
+     - Adaptive 2D AIV team scheduling + block-contiguous row ownership (87.5% BT hit on DFlash2)
+     - True 3-stage double-buffered pipelining (MTE2 || VEC || MTE3)
+     - 7 runtime-selectable KV compression / hybrid-tier modes (QWEN4_QSA_KV_MODE):
+         0 = BF16     (L1=BF16,     L2=BF16       1.00x, bit-exact — default)
+         1 = INT8_G32 (L1=INT8_G32, L2=INT8_G32   1.78x, ~40 dB SNR)
+         2 = K8V4_TQ  (L1=K8V4_TQ,  L2=K8V4_TQ    2.29x, WHT-32 + G32 U4 V)
+         3 = K4V4_TQ  (L1=K4V4_TQ,  L2=K4V4_TQ    3.20x, WHT-32 + G32 U4 K+V)
+         4 = HYB_INT8 (L1=Zero-Copy BF16, L2=INT8_G32 1.78x)
+         5 = HYB_K8V4 (L1=Zero-Copy BF16, L2=K8V4_TQ  2.29x)
+         6 = HYB_K4V4 (L1=Zero-Copy BF16, L2=K4V4_TQ  3.20x — Champion v3!)
+  2. Multi-pool decoupled KV coordinator: independent QSA, GDN, PLE, and per-layer unpadded
+     DFlash2 SlidingWindow pools with pool-aware CoW block copy (including L1<->L2 transcode).
+  3. Zero-leak iterative union-GBSA work stack supporting batch=8192 up to full 1M context.
 """
 
 from __future__ import annotations
@@ -30,7 +38,7 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.logger import logger
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import round_up
 
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _PLUGIN_DIR not in sys.path:
@@ -43,6 +51,18 @@ _INSTALLED_WORKER = False
 _HOST_SLAB_REFS: list[Any] = []
 _OFFLOAD_INITIALIZED = False
 
+# Per-256-elem chunk byte sizes by kv_mode (must match qsa_dva_kernels_v2.cpp!)
+# Tuple: (mode_name, l1_k_chunk_b, l1_v_chunk_b, l2_k_chunk_b, l2_v_chunk_b)
+_MODE_SPECS: dict[int, tuple[str, int, int, int, int]] = {
+    0: ("BF16",     512, 512, 512, 512),
+    1: ("INT8_G32", 288, 288, 288, 288),
+    2: ("K8V4_TQ",  288, 160, 288, 160),
+    3: ("K4V4_TQ",  160, 160, 160, 160),
+    4: ("HYB_INT8", 512, 512, 288, 288),
+    5: ("HYB_K8V4", 512, 512, 288, 160),
+    6: ("HYB_K4V4", 512, 512, 160, 160),
+}
+
 
 @dataclass(frozen=True)
 class DvaLayerInfo:
@@ -50,30 +70,88 @@ class DvaLayerInfo:
     max_phys_pages: int
     num_kv_heads: int
     head_dim: int
+    kv_mode: int = 0
     hbm_k: torch.Tensor | None = None
     hbm_v: torch.Tensor | None = None
     hbm_k_addr: int = 0
     hbm_v_addr: int = 0
     hbm_phys_pages: int = 0
+    l1_blocks: int = 0
+    block_size: int = 0
+    l1_k_tok_bytes: int = 0
+    l1_v_tok_bytes: int = 0
+    k_tok_bytes: int = 0
+    v_tok_bytes: int = 0
+    host_slab: torch.Tensor | None = None
 
 
-# Keyed by dummy_k.data_ptr() -> DvaLayerInfo
+# Keyed by kv_cache[0].data_ptr() -> DvaLayerInfo
 QSA_DVA_REGISTRY: dict[int, DvaLayerInfo] = {}
+_QSA_MAIN_V_PTRS: set[int] = set()
 
 # Per-layer allocation metadata handed from _allocate_kv_cache -> _reshape_kv_cache_v2
 _DVA_ALLOC_META: dict[str, dict[str, Any]] = {}
+
+# Pool routing metadata for pool-aware copy-on-write block copies
+_GROUP_POOL_KIND: dict[int, str] = {}
+_TENSOR_POOL_META: dict[int, tuple[str, int]] = {}
+_POOL_NUM_BLOCKS: dict[str, int] = {}
 
 
 def is_enabled() -> bool:
     return os.environ.get("QWEN4_QSA_DVA_OFFLOAD", "0") == "1"
 
 
+def kv_mode() -> int:
+    m = int(os.environ.get("QWEN4_QSA_KV_MODE", "0"))
+    if m not in _MODE_SPECS:
+        raise ValueError(f"Unsupported QWEN4_QSA_KV_MODE={m}; expected one of {tuple(_MODE_SPECS)}")
+    return m
+
+
+def l1_is_bf16(mode: int | None = None) -> bool:
+    m = kv_mode() if mode is None else mode
+    return m == 0 or m >= 4
+
+
+def kv_mode_chunk_bytes(mode: int | None = None) -> tuple[str, int, int]:
+    """Return (mode_name, l2_k_chunk_b, l2_v_chunk_b)."""
+    m = kv_mode() if mode is None else mode
+    name, _, _, l2_k, l2_v = _MODE_SPECS[m]
+    return name, l2_k, l2_v
+
+
+def qsa_main_tier_token_bytes(spec: Any, mode: int | None = None) -> tuple[int, int, int, int]:
+    """Return (l1_k_tb, l1_v_tb, l2_k_tb, l2_v_tb) for one QSA_MAIN token under kv_mode."""
+    m = kv_mode() if mode is None else mode
+    _, l1_k, l1_v, l2_k, l2_v = _MODE_SPECS[m]
+    token_elems = int(spec.num_kv_heads) * int(spec.head_size)
+    if token_elems % 256 != 0:
+        raise ValueError(f"QSA_MAIN token_elems={token_elems} must be a multiple of 256")
+    n_chunks = token_elems // 256
+    return n_chunks * l1_k, n_chunks * l1_v, n_chunks * l2_k, n_chunks * l2_v
+
+
+def qsa_main_token_bytes(spec: Any, mode: int | None = None) -> tuple[int, int]:
+    """Return (l2_k_tok_bytes, l2_v_tok_bytes) for one QSA_MAIN token under kv_mode."""
+    _, _, l2_k, l2_v = qsa_main_tier_token_bytes(spec, mode)
+    return l2_k, l2_v
+
+
 def dva_pool_gb() -> float:
-    return float(os.environ.get("QWEN4_QSA_DVA_GB", "32"))
+    return float(os.environ.get("QWEN4_QSA_DVA_GB", "36"))
 
 
 def gdn_hbm_blocks() -> int:
-    return int(os.environ.get("QWEN4_QSA_DVA_GDN_BLOCKS", "192"))
+    return int(os.environ.get("QWEN4_QSA_DVA_GDN_BLOCKS", "384"))
+
+
+def ple_hbm_blocks() -> int:
+    return int(os.environ.get("QWEN4_QSA_DVA_PLE_BLOCKS", "1024"))
+
+
+def draft_hbm_blocks() -> int:
+    return int(os.environ.get("QWEN4_QSA_DVA_DRAFT_BLOCKS", "1536"))
 
 
 def hbm_l1_blocks() -> int:
@@ -81,6 +159,10 @@ def hbm_l1_blocks() -> int:
     if not raw or raw == "auto":
         return 0
     return max(0, int(raw))
+
+
+def max_scratch_rows() -> int:
+    return int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_ROWS", "256"))
 
 
 _QSA_DVA_OPS_MOD: Any = None
@@ -138,11 +220,10 @@ def _load_qsa_dva_ops() -> Any:
     for d in search_dirs:
         matches = sorted(glob.glob(os.path.join(d, "qsa_dva_ops*.so")))
         if matches:
-            logger.info_once("Loading QSA DVA AscendC kernel (%s): %s", soc, matches[0])
+            logger.info_once("Loading QSA DVA v2 AscendC kernel (%s): %s", soc, matches[0])
             _QSA_DVA_OPS_MOD = _load_so_module(matches[0])
             return _QSA_DVA_OPS_MOD
 
-    # Auto-compile on-demand for unlisted SoCs (e.g., Ascend 910_93 A3 or x86_64 hosts)
     build_script = os.path.join(_PLUGIN_DIR, "scripts", "build_kernels.sh")
     if not os.path.isfile(build_script):
         raise RuntimeError(
@@ -159,21 +240,45 @@ def _load_qsa_dva_ops() -> Any:
             subprocess.check_call(["bash", build_script, soc, cache_dir])
             matches = sorted(glob.glob(os.path.join(cache_dir, "qsa_dva_ops*.so")))
     if not matches:
-        raise RuntimeError(f"Auto-compilation of qsa_dva_ops for SoC '{soc}' produced no .so in {cache_dir}")
+        raise RuntimeError(f"Auto-compilation succeeded but no qsa_dva_ops*.so found in {cache_dir}")
     _QSA_DVA_OPS_MOD = _load_so_module(matches[0])
     return _QSA_DVA_OPS_MOD
-
-
-def max_scratch_rows() -> int:
-    return int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_ROWS", "64"))
 
 
 def scratch_pages_per_row() -> int:
     return 17  # 17 * 128 = 2176 tokens >= 2048 + 3 residual
 
 
+def _compact_gdn_layout(layout) -> tuple[int, int, int]:
+    """Return (r1_off, r2_off, gdn_page_bytes) without r0 dead padding."""
+    r1 = layout.region("r1")
+    r2 = layout.region("r2")
+    align = max(512, int(getattr(layout, "alignment", 512)))
+    r1_off = 0
+    r2_off = round_up(int(r1.page_size_bytes), align)
+    gdn_page_bytes = round_up(r2_off + int(r2.page_size_bytes), align)
+    return r1_off, r2_off, gdn_page_bytes
+
+
+def _draft_swa_page_bytes(owner: Any) -> int:
+    """Use unpadded SlidingWindowSpec page_size_bytes on its dedicated draft pool."""
+    return int(getattr(owner.spec, "unpadded_page_size_bytes", owner.spec.page_size_bytes))
+
+
+def _is_draft_swa_spec(spec: Any) -> bool:
+    from vllm.v1.kv_cache_interface import AttentionSpec, SlidingWindowSpec
+    from vllm_ascend.models.qwen4_exp import cache_config as cc
+
+    if isinstance(spec, SlidingWindowSpec):
+        return True
+    # Native DFlash2 sliding window may wrap AttentionSpec with is_draft=True
+    if isinstance(spec, AttentionSpec) and getattr(spec, "is_draft", False) and not isinstance(spec, cc.HiddenStateCacheSpec):
+        return True
+    return False
+
+
 class QSADvaScratchPool:
-    """Shared fixed-address NPU scratch buffer reused across all QSA layers."""
+    """Shared fixed-address NPU BF16 scratch buffer reused across all QSA layers."""
 
     def __init__(
         self,
@@ -212,7 +317,7 @@ class QSADvaScratchPool:
         self.bt = torch.arange(self.total_pages, dtype=torch.int32, device=device).view(max_rows, sppr).contiguous()
         self.id_bt_1d = torch.arange(self.total_pages, dtype=torch.int32, device=device).unsqueeze(0).contiguous()
         logger.info_once(
-            "Allocated shared QSA DVA NPU scratch pool: %d rows x %d pages (%.1f MiB total)",
+            "Allocated shared QSA DVA v2 NPU scratch pool: %d rows x %d pages (%.1f MiB total)",
             max_rows,
             sppr,
             (self.k.nbytes + self.v.nbytes) / (1024 * 1024),
@@ -255,12 +360,18 @@ def _install_cache_config_patch() -> None:
     orig_kv_config = cc.get_qwen4_exp_kv_cache_config
     orig_get_kv_cache_configs = planning_mod.get_kv_cache_configs
 
-    # Track Pass-1 budget planning vs Pass-2 exact-block unification in get_kv_cache_configs.
-    # Upstream vLLM Pass-2 calls builder.get_kv_cache_config_from_groups(..., min_num_blocks),
-    # which Ascend forwards as available_memory = min_num_blocks * pool_bytes. For affine-overhead
-    # tiered KV pools (fixed GDN/L1/scratch + linear r4+r5), Pass-2 must materialize exact
-    # min_num_blocks instead of subtracting fixed_hbm a second time.
     _plan_tls = threading.local()
+
+    def _qsa_tier_block_bytes(layout1) -> tuple[int, int, int, int, int]:
+        """Return (qsa_block_size, l1_k_blk_b, l1_v_blk_b, l2_k_blk_b, l2_v_blk_b) for one QSA_MAIN layer."""
+        mode = kv_mode()
+        for o in layout1.owners:
+            if o.role == cc.QSA_MAIN:
+                bs = int(getattr(o.spec, "block_size", 1152))
+                l1_k_tb, l1_v_tb, l2_k_tb, l2_v_tb = qsa_main_tier_token_bytes(o.spec, mode)
+                return bs, bs * l1_k_tb, bs * l1_v_tb, bs * l2_k_tb, bs * l2_v_tb
+        r0_p = layout1.region("r0").page_size_bytes
+        return 1152, r0_p // 2, r0_p // 2, r0_p // 2, r0_p // 2
 
     def patched_pool_bytes(kv_cache_groups):
         if not is_enabled():
@@ -270,8 +381,13 @@ def _install_cache_config_patch() -> None:
             return None
         r4_p = layout1.region("r4").page_size_bytes
         r5_p = layout1.region("r5").page_size_bytes
-        hidden_p = sum(cc._private_page_bytes(o) for o in layout1.owners if o.role == cc.HIDDEN)
-        return layout1.slot_count * (r4_p + r5_p) + hidden_p
+        # Draft SWA layers use a bounded pool (draft_hbm_blocks), NOT linear num_blocks!
+        non_draft_hidden_p = sum(
+            cc._private_page_bytes(o)
+            for o in layout1.owners
+            if o.role == cc.HIDDEN and not _is_draft_swa_spec(o.spec)
+        )
+        return layout1.slot_count * (r4_p + r5_p) + non_draft_hidden_p
 
     def _build_tiered_kv_cache_config(
         vllm_config,
@@ -288,40 +404,58 @@ def _install_cache_config_patch() -> None:
         gdn_group_counts = Counter(o.group_id for o in layout1.owners if o.role == cc.GDN)
         gdn_slot_count = max(gdn_group_counts.values(), default=0)
         gdn_blocks = gdn_hbm_blocks()
+        draft_blocks = draft_hbm_blocks()
         private_owners = [o for o in layout1.owners if o.role in (cc.HIDDEN, cc.PLE)]
-        scratch_reserve = int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_MB", "384")) * 1024 * 1024
-        dva_per_block = max(1, num_qsa_layers * r0_p)
+        draft_swa_owners = [o for o in private_owners if o.role == cc.HIDDEN and _is_draft_swa_spec(o.spec)]
+        default_scratch_mb = max(384, int(math.ceil(max_scratch_rows() * 2.25)) + 64)
+        scratch_reserve = int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_MB", str(default_scratch_mb))) * 1024 * 1024
+
+        mode = kv_mode()
+        mode_name, _, _ = kv_mode_chunk_bytes(mode)
+        qsa_block_size, l1_k_blk_b, l1_v_blk_b, l2_k_blk_b, l2_v_blk_b = _qsa_tier_block_bytes(layout1)
+        l1_kv_blk_b = l1_k_blk_b + l1_v_blk_b
+        l2_kv_blk_b = l2_k_blk_b + l2_v_blk_b
+        l1_per_block = max(1, num_qsa_layers * l1_kv_blk_b)
+        dva_per_block = max(1, num_qsa_layers * l2_kv_blk_b)
         req_l1_blocks = hbm_l1_blocks()
+        ple_blocks = ple_hbm_blocks()
 
         eff_gdn_blocks = min(gdn_blocks, num_blocks)
+        eff_ple_blocks = min(ple_blocks, num_blocks)
+        eff_draft_blocks = min(draft_blocks, num_blocks)
         eff_l1_blocks = min(req_l1_blocks, num_blocks)
         eff_dva_blocks = max(0, num_blocks - eff_l1_blocks)
 
         if log_summary:
-            qsa_block_size = 1152
-            for o in layout1.owners:
-                if o.role == cc.QSA_MAIN:
-                    qsa_block_size = getattr(o.spec, "block_size", 1152)
-                    break
+            _, _, gdn_page_b = _compact_gdn_layout(layout1)
             dva_gib = (eff_dva_blocks * dva_per_block) / (1024 ** 3)
-            l1_gib = (eff_l1_blocks * dva_per_block) / (1024 ** 3)
+            l1_gib = (eff_l1_blocks * l1_per_block) / (1024 ** 3)
             r45_gib = (num_blocks * layout1.slot_count * (r4_p + r5_p)) / (1024 ** 3)
-            gdn_gib = (eff_gdn_blocks * gdn_slot_count * r0_p) / (1024 ** 3)
+            gdn_gib = (eff_gdn_blocks * gdn_slot_count * gdn_page_b) / (1024 ** 3)
+            draft_gib = (
+                eff_draft_blocks * sum(_draft_swa_page_bytes(o) for o in draft_swa_owners)
+            ) / (1024 ** 3)
+            comp_ratio = r0_p / max(1, l2_kv_blk_b)
             logger.info_once(
-                "Qwen4 QSA Tiered KV pool: %d blocks (~%.2fM tokens) = L1 HBM[%d] (%.2f GiB/card, ~%.0fK tok) + "
-                "L2 Host DVA[%d] (%.2f GiB/card), total HBM=%.2f GiB/card (L1=%.2f + r4+r5=%.2f + GDN[%d]=%.2f + scratch=%d MiB)",
+                "Qwen4 QSA Tiered v2 [%s L2=%.2fx]: %d blocks (~%.2fM tokens, blk=%d) = L1 HBM[%d] (%.2f GiB, ~%.0fK tok) + "
+                "L2 Host DVA[%d] (%.2f GiB), HBM=%.2f GiB/card (L1=%.2f + r4+r5=%.2f + GDN[%d]=%.2f + DraftSWA[%d]=%.2f + scratch=%d MiB)",
+                mode_name,
+                comp_ratio,
                 num_blocks,
                 (num_blocks * qsa_block_size) / 1e6,
+                qsa_block_size,
                 eff_l1_blocks,
                 l1_gib,
                 (eff_l1_blocks * qsa_block_size) / 1e3,
                 eff_dva_blocks,
                 dva_gib,
-                l1_gib + r45_gib + gdn_gib,
+                l1_gib + r45_gib + gdn_gib + draft_gib,
                 l1_gib,
                 r45_gib,
                 eff_gdn_blocks,
                 gdn_gib,
+                eff_draft_blocks if draft_swa_owners else 0,
+                draft_gib,
                 scratch_reserve // (1024 * 1024),
             )
 
@@ -352,16 +486,25 @@ def _install_cache_config_patch() -> None:
                         offset=region.offset + owners[0].slot * layout.slot_backing_size,
                     )
                 )
-        tensors.extend(
-            cc.KVCacheTensor(
-                size=cc._private_page_bytes(o) * (eff_gdn_blocks if o.role == cc.PLE else num_blocks),
-                layers=[o.layer_name],
-                layer_stride=cc._private_page_bytes(o) * (eff_gdn_blocks if o.role == cc.PLE else num_blocks),
-                block_stride=cc._private_page_bytes(o),
-                offset=0,
+        for o in private_owners:
+            if o.role == cc.PLE:
+                pb = cc._private_page_bytes(o)
+                n_priv = eff_ple_blocks
+            elif _is_draft_swa_spec(o.spec):
+                pb = _draft_swa_page_bytes(o)
+                n_priv = eff_draft_blocks
+            else:
+                pb = cc._private_page_bytes(o)
+                n_priv = num_blocks
+            tensors.append(
+                cc.KVCacheTensor(
+                    size=pb * n_priv,
+                    layers=[o.layer_name],
+                    layer_stride=pb * n_priv,
+                    block_stride=pb,
+                    offset=0,
+                )
             )
-            for o in private_owners
-        )
         return cc.KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=tensors,
@@ -380,17 +523,24 @@ def _install_cache_config_patch() -> None:
         r4_p = layout1.region("r4").page_size_bytes
         r5_p = layout1.region("r5").page_size_bytes
         private_owners = [o for o in layout1.owners if o.role in (cc.HIDDEN, cc.PLE)]
-        hidden_per_block = sum(cc._private_page_bytes(o) for o in private_owners if o.role == cc.HIDDEN)
-        hbm_per_block = max(1, layout1.slot_count * (r4_p + r5_p) + hidden_per_block)
+        non_draft_hidden_per_block = sum(
+            cc._private_page_bytes(o)
+            for o in private_owners
+            if o.role == cc.HIDDEN and not _is_draft_swa_spec(o.spec)
+        )
+        draft_swa_per_block = sum(
+            _draft_swa_page_bytes(o)
+            for o in private_owners
+            if o.role == cc.HIDDEN and _is_draft_swa_spec(o.spec)
+        )
+        hbm_per_block = max(1, layout1.slot_count * (r4_p + r5_p) + non_draft_hidden_per_block)
         inferred_blocks = max(1, available_memory // hbm_per_block)
 
-        # Probe calls (num_blocks == 1) materialize exact 1 block without logging.
         if inferred_blocks == 1 and available_memory <= hbm_per_block:
             return _build_tiered_kv_cache_config(
                 vllm_config, kv_cache_groups, layout1, 1, log_summary=False
             )
 
-        # Pass-2 cross-rank unification shrink: materialize exact min_num_blocks directly.
         ctx = getattr(_plan_tls, "ctx", None)
         if (
             ctx is not None
@@ -405,14 +555,27 @@ def _install_cache_config_patch() -> None:
         gdn_group_counts = Counter(o.group_id for o in layout1.owners if o.role == cc.GDN)
         gdn_slot_count = max(gdn_group_counts.values(), default=0)
         gdn_blocks = gdn_hbm_blocks()
+        ple_blocks = ple_hbm_blocks()
+        draft_blocks = draft_hbm_blocks()
         ple_per_block = sum(cc._private_page_bytes(o) for o in private_owners if o.role == cc.PLE)
 
-        scratch_reserve = int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_MB", "384")) * 1024 * 1024
-        dva_per_block = max(1, num_qsa_layers * r0_p)
-        req_l1_blocks = hbm_l1_blocks()
-        l1_hbm_bytes = req_l1_blocks * dva_per_block
+        default_scratch_mb = max(384, int(math.ceil(max_scratch_rows() * 2.25)) + 64)
+        scratch_reserve = int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_MB", str(default_scratch_mb))) * 1024 * 1024
 
-        fixed_hbm = gdn_slot_count * gdn_blocks * r0_p + ple_per_block * gdn_blocks + scratch_reserve + l1_hbm_bytes
+        _, l1_k_blk_b, l1_v_blk_b, l2_k_blk_b, l2_v_blk_b = _qsa_tier_block_bytes(layout1)
+        l1_per_block = max(1, num_qsa_layers * (l1_k_blk_b + l1_v_blk_b))
+        dva_per_block = max(1, num_qsa_layers * (l2_k_blk_b + l2_v_blk_b))
+        req_l1_blocks = hbm_l1_blocks()
+        l1_hbm_bytes = req_l1_blocks * l1_per_block
+
+        _, _, gdn_page_b = _compact_gdn_layout(layout1)
+        fixed_hbm = (
+            gdn_slot_count * gdn_blocks * gdn_page_b
+            + ple_per_block * ple_blocks
+            + draft_swa_per_block * draft_blocks
+            + scratch_reserve
+            + l1_hbm_bytes
+        )
         avail_for_qsa = max(hbm_per_block, available_memory - fixed_hbm)
         hbm_max_blocks = max(1, avail_for_qsa // hbm_per_block)
 
@@ -422,13 +585,14 @@ def _install_cache_config_patch() -> None:
 
         if hbm_max_blocks < target_blocks:
             logger.warning(
-                "Qwen4 QSA Tiered KV: available HBM %.2f GiB constrained pool to %d blocks (< target %d = L1[%d] + L2[%d]). "
-                "Consider setting --kv-cache-memory-bytes or reducing QWEN4_QSA_DVA_HBM_BLOCKS.",
+                "Qwen4 QSA Tiered v2: available HBM %.2f GiB constrained pool to %d blocks (< target %d = L1[%d] + L2[%d]; fixed=%.2f GiB). "
+                "Consider tuning --kv-cache-memory-bytes or QWEN4_QSA_DVA_HBM_BLOCKS.",
                 available_memory / (1024 ** 3),
                 hbm_max_blocks,
                 target_blocks,
                 req_l1_blocks,
                 dva_max_blocks,
+                fixed_hbm / (1024 ** 3),
             )
 
         candidate = min(hbm_max_blocks, target_blocks)
@@ -486,12 +650,16 @@ def _install_coordinator_patch() -> None:
     import vllm.v1.core.kv_cache_coordinator as vllm_coord_mod
     import vllm_ascend.patch.platform.patch_kv_cache_coordinator as pcoord
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager, MambaManager
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CrossAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
 
     orig_factory = pcoord.get_kv_cache_coordinator
 
-    def _split_gdn_pool_on_coordinator(coord: Any) -> Any:
+    def _split_pools_on_coordinator(coord: Any) -> Any:
         has_mamba = any(isinstance(m, MambaManager) for m in coord.single_type_managers)
         has_full = any(
             isinstance(pcoord._manager_spec(g.kv_cache_spec), FullAttentionSpec)
@@ -500,40 +668,81 @@ def _install_coordinator_patch() -> None:
         if not (has_mamba and has_full):
             return coord
 
-        gdn_blocks = min(gdn_hbm_blocks(), coord.block_pool.num_gpu_blocks)
-        bp = coord.block_pool
-        gdn_pool = BlockPool(
-            num_gpu_blocks=gdn_blocks,
-            enable_caching=bp.enable_caching,
-            hash_block_size=bp.hash_block_size,
-            enable_kv_cache_events=False,
-            metrics_collector=None,
-            num_hash_lookahead_tokens=getattr(bp, "num_hash_lookahead_tokens", 0),
-        )
-        coord.gdn_block_pool = gdn_pool
-        mamba_gids: set[int] = set()
-        for gid, mgr in enumerate(coord.single_type_managers):
-            if isinstance(mgr, MambaManager):
-                mgr.block_pool = gdn_pool
-                mgr.null_block = gdn_pool.null_block
-                mamba_gids.add(gid)
+        import vllm_ascend.models.qwen4_exp.cache_config as cc
 
-        # Route deferred_frees / CoW free_blocks calls on coord.block_pool back to their owning pool!
-        gdn_block_obj_ids = {id(b) for b in gdn_pool.blocks}
+        bp = coord.block_pool
+        gdn_blocks = min(gdn_hbm_blocks(), bp.num_gpu_blocks)
+        eff_ple_blocks = min(ple_hbm_blocks(), bp.num_gpu_blocks)
+        eff_draft_blocks = min(draft_hbm_blocks(), bp.num_gpu_blocks)
+
+        def _make_sub_pool(n_blocks: int) -> BlockPool:
+            return BlockPool(
+                num_gpu_blocks=n_blocks,
+                enable_caching=bp.enable_caching,
+                hash_block_size=bp.hash_block_size,
+                enable_kv_cache_events=False,
+                metrics_collector=None,
+                num_hash_lookahead_tokens=getattr(bp, "num_hash_lookahead_tokens", 0),
+            )
+
+        gdn_pool = _make_sub_pool(gdn_blocks)
+        coord.gdn_block_pool = gdn_pool
+        gdn_gids: set[int] = set()
+        ple_pools: dict[int, BlockPool] = {}
+        draft_pools: dict[int, BlockPool] = {}
+
+        for gid, (mgr, grp) in enumerate(zip(coord.single_type_managers, coord.kv_cache_config.kv_cache_groups)):
+            mgr_spec = pcoord._manager_spec(grp.kv_cache_spec)
+            if isinstance(mgr, MambaManager):
+                ln = grp.layer_names[0] if grp.layer_names else ""
+                role = cc._classify_spec(ln, mgr_spec, getattr(grp, "is_eagle_group", False))
+                if role == cc.PLE:
+                    p = _make_sub_pool(eff_ple_blocks)
+                    ple_pools[gid] = p
+                    mgr.block_pool = p
+                    mgr.null_block = p.null_block
+                else:
+                    mgr.block_pool = gdn_pool
+                    mgr.null_block = gdn_pool.null_block
+                    gdn_gids.add(gid)
+            elif isinstance(mgr, SlidingWindowManager) or _is_draft_swa_spec(mgr_spec):
+                # Each DFlash2 draft layer has its own independent HBM slab, so each gets its own BlockPool!
+                p = _make_sub_pool(eff_draft_blocks)
+                draft_pools[gid] = p
+                mgr.block_pool = p
+                mgr.null_block = p.null_block
+
+        coord.ple_block_pools = ple_pools
+        coord.draft_block_pools = draft_pools
+
+        block_obj_to_pool: dict[int, BlockPool] = {id(b): gdn_pool for b in gdn_pool.blocks}
+        for p in ple_pools.values():
+            for b in p.blocks:
+                block_obj_to_pool[id(b)] = p
+        for p in draft_pools.values():
+            for b in p.blocks:
+                block_obj_to_pool[id(b)] = p
+
         orig_bp_free_blocks = bp.free_blocks
 
         def _routed_free_blocks(ordered_blocks):
             qsa_blks = []
-            gdn_blks = []
+            by_pool: dict[int, tuple[BlockPool, list[Any]]] = {}
             for blk in ordered_blocks:
-                if id(blk) in gdn_block_obj_ids:
-                    gdn_blks.append(blk)
-                else:
+                owner_pool = block_obj_to_pool.get(id(blk))
+                if owner_pool is None:
                     qsa_blks.append(blk)
+                else:
+                    pid = id(owner_pool)
+                    entry = by_pool.get(pid)
+                    if entry is None:
+                        by_pool[pid] = (owner_pool, [blk])
+                    else:
+                        entry[1].append(blk)
             if qsa_blks:
                 orig_bp_free_blocks(qsa_blks)
-            if gdn_blks:
-                gdn_pool.free_blocks(gdn_blks)
+            for owner_pool, blks in by_pool.values():
+                owner_pool.free_blocks(blks)
 
         bp.free_blocks = _routed_free_blocks
 
@@ -608,15 +817,21 @@ def _install_coordinator_patch() -> None:
             bp.free_block_queue = TieredFreeBlockQueue(all_free, eff_l1)
 
         logger.info(
-            "QSA Tiered coordinator split: QSA block_pool=%d blocks (L1 HBM=%d, L2 DVA=%d), GDN/PLE HBM block_pool=%d blocks (groups=%s)",
+            "QSA Tiered v2 coordinator split: QSA pool=%d (L1=%d, L2=%d), GDN pool=%d (groups=%s), "
+            "PLE pools=%dx%d (groups=%s), DraftSWA pools=%dx%d (groups=%s)",
             bp.num_gpu_blocks,
             eff_l1,
             bp.num_gpu_blocks - eff_l1,
             gdn_blocks,
-            tuple(sorted(mamba_gids)),
+            tuple(sorted(gdn_gids)),
+            len(ple_pools),
+            eff_ple_blocks if ple_pools else 0,
+            tuple(sorted(ple_pools)),
+            len(draft_pools),
+            eff_draft_blocks if draft_pools else 0,
+            tuple(sorted(draft_pools)),
         )
 
-        # Wrap get_num_blocks_to_allocate so GDN/PLE allocations check gdn_block_pool!
         def _wrapped_get_num_blocks_to_allocate(
             request_id: str,
             num_tokens: int,
@@ -654,65 +869,88 @@ def _install_coordinator_patch() -> None:
                         apply_admission_cap=apply_admission_cap,
                         prefill_end=prefill_end,
                     )
-                if i in mamba_gids:
+                if i in gdn_gids:
                     gdn_needed += need
+                elif i in ple_pools:
+                    if need > ple_pools[i].get_num_free_blocks():
+                        return bp.num_gpu_blocks + 1
+                elif i in draft_pools:
+                    if need > draft_pools[i].get_num_free_blocks():
+                        return bp.num_gpu_blocks + 1
                 else:
                     qsa_needed += need
             if gdn_needed > gdn_pool.get_num_free_blocks():
-                # Signal insufficient GDN HBM blocks so KVCacheManager cleanly waits/preempts
                 return bp.num_gpu_blocks + 1
             return qsa_needed
 
         coord.get_num_blocks_to_allocate = _wrapped_get_num_blocks_to_allocate
 
-        # Fix find_longest_cache_hit / find_longest_cache_hit_per_group so MambaSpec looks up gdn_pool!
         if hasattr(coord, "attention_groups") and bp.enable_caching:
-            orig_flch = coord.find_longest_cache_hit
-
-            def _wrapped_find_longest_cache_hit(block_hashes, max_cache_hit_length):
-                # Patch manager_cls.find_longest_cache_hit dispatch for MambaSpec -> gdn_pool
-                orig_mamba_fn = MambaManager.find_longest_cache_hit
-
-                @classmethod  # type: ignore[misc]
-                def _mamba_flch_redirect(cls, *args, **kwargs):
-                    if kwargs.get("block_pool") is bp:
-                        kwargs["block_pool"] = gdn_pool
-                    return orig_mamba_fn.__func__(cls, *args, **kwargs)
-
-                MambaManager.find_longest_cache_hit = _mamba_flch_redirect  # type: ignore[assignment]
-                try:
-                    return orig_flch(block_hashes, max_cache_hit_length)
-                finally:
-                    MambaManager.find_longest_cache_hit = orig_mamba_fn  # type: ignore[assignment]
-
-            coord.find_longest_cache_hit = _wrapped_find_longest_cache_hit
-
-            if hasattr(coord, "find_longest_cache_hit_per_group"):
-                orig_flch_pg = coord.find_longest_cache_hit_per_group
-
-                def _wrapped_flch_pg(block_hashes, max_cache_hit_length):
+            def _make_flch_wrapper(orig_fn):
+                def _wrapped(block_hashes, max_cache_hit_length):
                     orig_mamba_fn = MambaManager.find_longest_cache_hit
+                    orig_swa_fn = SlidingWindowManager.find_longest_cache_hit
+
+                    def _dispatch_per_pool(orig_cls_fn, cls, pool_map, fallback_pool, args, kwargs):
+                        if kwargs.get("block_pool") is not bp:
+                            return orig_cls_fn.__func__(cls, *args, **kwargs)
+                        gids = kwargs.get("kv_cache_group_ids")
+                        if not gids:
+                            kwargs["block_pool"] = fallback_pool
+                            return orig_cls_fn.__func__(cls, *args, **kwargs)
+                        # Group gids by their owning BlockPool (preserving order)
+                        if all(pool_map.get(g, fallback_pool) is pool_map.get(gids[0], fallback_pool) for g in gids):
+                            kwargs["block_pool"] = pool_map.get(gids[0], fallback_pool)
+                            return orig_cls_fn.__func__(cls, *args, **kwargs)
+                        cur_max = kwargs["max_length"]
+                        while True:
+                            per_blocks = []
+                            min_len = cur_max
+                            for g in gids:
+                                sub_kw = dict(
+                                    kwargs,
+                                    kv_cache_group_ids=(g,),
+                                    block_pool=pool_map.get(g, fallback_pool),
+                                    max_length=cur_max,
+                                )
+                                res_blks, res_len = orig_cls_fn.__func__(cls, *args, **sub_kw)
+                                per_blocks.append(res_blks[0])
+                                if res_len < min_len:
+                                    min_len = res_len
+                            if min_len == cur_max or min_len == 0:
+                                return tuple(per_blocks), min_len
+                            cur_max = min_len
 
                     @classmethod  # type: ignore[misc]
-                    def _mamba_flch_redirect(cls, *args, **kwargs):
-                        if kwargs.get("block_pool") is bp:
-                            kwargs["block_pool"] = gdn_pool
-                        return orig_mamba_fn.__func__(cls, *args, **kwargs)
+                    def _mamba_redirect(cls, *args, **kwargs):
+                        return _dispatch_per_pool(orig_mamba_fn, cls, ple_pools, gdn_pool, args, kwargs)
 
-                    MambaManager.find_longest_cache_hit = _mamba_flch_redirect  # type: ignore[assignment]
+                    @classmethod  # type: ignore[misc]
+                    def _swa_redirect(cls, *args, **kwargs):
+                        return _dispatch_per_pool(orig_swa_fn, cls, draft_pools, bp, args, kwargs)
+
+                    MambaManager.find_longest_cache_hit = _mamba_redirect  # type: ignore[assignment]
+                    if draft_pools:
+                        SlidingWindowManager.find_longest_cache_hit = _swa_redirect  # type: ignore[assignment]
                     try:
-                        return orig_flch_pg(block_hashes, max_cache_hit_length)
+                        return orig_fn(block_hashes, max_cache_hit_length)
                     finally:
                         MambaManager.find_longest_cache_hit = orig_mamba_fn  # type: ignore[assignment]
+                        if draft_pools:
+                            SlidingWindowManager.find_longest_cache_hit = orig_swa_fn  # type: ignore[assignment]
 
-                coord.find_longest_cache_hit_per_group = _wrapped_flch_pg
+                return _wrapped
+
+            coord.find_longest_cache_hit = _make_flch_wrapper(coord.find_longest_cache_hit)
+            if hasattr(coord, "find_longest_cache_hit_per_group"):
+                coord.find_longest_cache_hit_per_group = _make_flch_wrapper(coord.find_longest_cache_hit_per_group)
 
         return coord
 
     def patched_get_kv_cache_coordinator(*args, **kwargs):
         coord = orig_factory(*args, **kwargs)
         if is_enabled():
-            return _split_gdn_pool_on_coordinator(coord)
+            return _split_pools_on_coordinator(coord)
         return coord
 
     pcoord.get_kv_cache_coordinator = patched_get_kv_cache_coordinator
@@ -747,9 +985,13 @@ def _install_attn_utils_patch() -> None:
 
         num_blocks = kv_cache_config.num_blocks
         eff_gdn_blocks = min(gdn_hbm_blocks(), num_blocks)
+        eff_ple_blocks = min(ple_hbm_blocks(), num_blocks)
+        eff_draft_blocks = min(draft_hbm_blocks(), num_blocks)
         eff_l1_blocks = min(hbm_l1_blocks(), num_blocks)
         eff_dva_blocks = max(0, num_blocks - eff_l1_blocks)
         alignment = 2 * 1024 * 1024
+        mode = kv_mode()
+        mode_name, _, _ = kv_mode_chunk_bytes(mode)
 
         r0 = qwen4_layout.region("r0")
         r1 = qwen4_layout.region("r1")
@@ -762,12 +1004,23 @@ def _install_attn_utils_patch() -> None:
             key=lambda o: o.slot,
         )
         num_qsa_layers = len(qsa_main_owners)
-        layer_dva_bytes = eff_dva_blocks * r0.page_size_bytes
+        assert num_qsa_layers > 0
+        qsa_spec = qsa_main_owners[0].spec
+        qsa_block_size = int(qsa_spec.block_size)
+        l1_k_tok_b, l1_v_tok_b, k_tok_b, v_tok_b = qsa_main_tier_token_bytes(qsa_spec, mode)
+        l1_k_blk_b = qsa_block_size * l1_k_tok_b
+        l1_v_blk_b = qsa_block_size * l1_v_tok_b
+        k_blk_b = qsa_block_size * k_tok_b
+        v_blk_b = qsa_block_size * v_tok_b
+        kv_blk_b = k_blk_b + v_blk_b
+
+        layer_dva_bytes = eff_dva_blocks * kv_blk_b
         total_dva_bytes = num_qsa_layers * layer_dva_bytes
 
-        # 1. Initialize L2 Host DRAM DVA slab (only for eff_dva_blocks!)
+        # 1. Initialize L2 Host DRAM DVA slab (compressed!)
         dev_idx = torch_npu.npu.current_device()
         host_dva_base = 0
+        host_slab = None
         if total_dva_bytes > 0:
             reserve_bytes = math.ceil((total_dva_bytes + 64 * 1024 * 1024) / (1024 ** 3)) * (1024 ** 3)
             if not _OFFLOAD_INITIALIZED:
@@ -795,11 +1048,14 @@ def _install_attn_utils_patch() -> None:
             if eff_l1_blocks == 0:
                 for i in range(num_qsa_layers):
                     off = i * layer_dva_bytes
-                    host_slab[off : off + r0.page_size_bytes].zero_()
+                    host_slab[off : off + kv_blk_b].zero_()
 
-        # 2. Allocate L1 HBM backing for QSA_MAIN hot tier (separate contiguous K & V per layer!)
-        l1_layer_bytes = eff_l1_blocks * r0.page_size_bytes
-        l1_layer_stride = round_up(l1_layer_bytes, qwen4_layout.alignment) if eff_l1_blocks > 0 else 0
+        # 2. Allocate L1 HBM backing for QSA_MAIN hot tier (BF16 in pure/hybrid modes, compressed in modes 1..3)
+        l1_k_bytes = eff_l1_blocks * l1_k_blk_b
+        l1_v_bytes = eff_l1_blocks * l1_v_blk_b
+        l1_k_aligned = round_up(l1_k_bytes, qwen4_layout.alignment) if eff_l1_blocks > 0 else 0
+        l1_v_aligned = round_up(l1_v_bytes, qwen4_layout.alignment) if eff_l1_blocks > 0 else 0
+        l1_layer_stride = l1_k_aligned + l1_v_aligned
         l1_hbm_backing = (
             au._allocate_int8_cache_tensor(num_qsa_layers * l1_layer_stride, alignment, device)
             if eff_l1_blocks > 0
@@ -814,31 +1070,18 @@ def _install_attn_utils_patch() -> None:
             qwen4_layout.slot_count * r45_slot_stride, alignment, device
         )
 
-        # 4. Compact HBM allocation for GDN (r1 + r2) bounded to eff_gdn_blocks!
+        # 4. Compact HBM allocation for GDN (r1 + r2) bounded to eff_gdn_blocks (zero r0 dead padding!)
+        gdn_r1_off, gdn_r2_off, gdn_page_bytes = _compact_gdn_layout(qwen4_layout)
         gdn_group_counts = Counter(o.group_id for o in qwen4_layout.owners if o.role == cc.GDN)
         gdn_slot_count = max(gdn_group_counts.values(), default=0)
-        gdn_slot_stride = round_up(eff_gdn_blocks * r0.page_size_bytes, qwen4_layout.alignment)
+        gdn_slot_stride = round_up(eff_gdn_blocks * gdn_page_bytes, qwen4_layout.alignment)
         gdn_backing = au._allocate_int8_cache_tensor(
             gdn_slot_count * gdn_slot_stride, alignment, device
         )
 
-        logger.info_once(
-            "Allocated QSA Tiered KV on device %d: L1 HBM[%d]=%.2f GiB, L2 Host DVA[%d]=%.2f GiB (base=%s, %d layers), "
-            "HBM r4+r5=%.2f GiB, HBM GDN[%d]=%.2f GiB",
-            dev_idx,
-            eff_l1_blocks,
-            (l1_hbm_backing.numel() / (1024 ** 3)) if l1_hbm_backing is not None else 0.0,
-            eff_dva_blocks,
-            total_dva_bytes / (1024 ** 3),
-            hex(host_dva_base),
-            num_qsa_layers,
-            r45_backing.numel() / (1024 ** 3),
-            eff_gdn_blocks,
-            gdn_backing.numel() / (1024 ** 3),
-        )
-
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         qsa_slot_by_name = {o.layer_name: idx for idx, o in enumerate(qsa_main_owners)}
+        draft_swa_total_bytes = 0
 
         for owner in qwen4_layout.owners:
             ln = owner.layer_name
@@ -850,11 +1093,25 @@ def _install_attn_utils_patch() -> None:
                     kv_cache_raw_tensors[ln] = torch.zeros(262144, dtype=torch.int8, device=device)
                 _DVA_ALLOC_META[ln] = {
                     "role": cc.QSA_MAIN,
+                    "kv_mode": mode,
                     "dva_base": (host_dva_base + layer_idx * layer_dva_bytes) if total_dva_bytes > 0 else 0,
                     "num_blocks": num_blocks,
                     "l1_blocks": eff_l1_blocks,
-                    "l1_offset": layer_idx * l1_layer_stride,
-                    "l1_bytes": l1_layer_bytes,
+                    "l1_k_offset": layer_idx * l1_layer_stride,
+                    "l1_k_bytes": l1_k_bytes,
+                    "l1_v_offset": layer_idx * l1_layer_stride + l1_k_aligned,
+                    "l1_v_bytes": l1_v_bytes,
+                    "l1_k_tok_bytes": l1_k_tok_b,
+                    "l1_v_tok_bytes": l1_v_tok_b,
+                    "k_tok_bytes": k_tok_b,
+                    "v_tok_bytes": v_tok_b,
+                    "block_size": qsa_block_size,
+                    "host_slab_slice": (
+                        host_slab[layer_idx * layer_dva_bytes : (layer_idx + 1) * layer_dva_bytes]
+                        .view(eff_dva_blocks, qsa_block_size // 4, 4 * (k_tok_b + v_tok_b))
+                        if (host_slab is not None and eff_dva_blocks > 0)
+                        else None
+                    ),
                 }
             elif owner.role == cc.QSA_RAW:
                 kv_cache_raw_tensors[ln] = r45_backing
@@ -877,29 +1134,54 @@ def _install_attn_utils_patch() -> None:
                 _DVA_ALLOC_META[ln] = {
                     "role": cc.GDN,
                     "offset": owner.slot * gdn_slot_stride,
-                    "r1_off": r1.offset,
-                    "r2_off": r2.offset,
-                    "block_stride": r0.page_size_bytes,
+                    "r1_off": gdn_r1_off,
+                    "r2_off": gdn_r2_off,
+                    "block_stride": gdn_page_bytes,
                     "num_blocks": eff_gdn_blocks,
                 }
             elif owner.role == cc.PLE:
                 size = owner.spec.state_content_size_bytes
                 kv_cache_raw_tensors[ln] = au._allocate_int8_cache_tensor(
-                    eff_gdn_blocks * size, alignment, device
+                    eff_ple_blocks * size, alignment, device
                 )
                 _DVA_ALLOC_META[ln] = {
                     "role": cc.PLE,
-                    "num_blocks": eff_gdn_blocks,
+                    "num_blocks": eff_ple_blocks,
                 }
             elif owner.role == cc.HIDDEN:
-                size = owner.spec.page_size_bytes
+                is_draft_swa = _is_draft_swa_spec(owner.spec)
+                page_bytes = _draft_swa_page_bytes(owner) if is_draft_swa else cc._private_page_bytes(owner)
+                n_priv = eff_draft_blocks if is_draft_swa else num_blocks
+                alloc_bytes = n_priv * page_bytes
+                if is_draft_swa:
+                    draft_swa_total_bytes += alloc_bytes
                 kv_cache_raw_tensors[ln] = au._allocate_int8_cache_tensor(
-                    num_blocks * size, alignment, device
+                    alloc_bytes, alignment, device
                 )
                 _DVA_ALLOC_META[ln] = {
                     "role": cc.HIDDEN,
-                    "num_blocks": num_blocks,
+                    "is_draft_swa": is_draft_swa,
+                    "num_blocks": n_priv,
+                    "page_stride_bytes": page_bytes,
                 }
+
+        logger.info_once(
+            "Allocated QSA Tiered v2 [%s] on dev %d: L1 HBM[%d]=%.2f GiB, L2 DVA[%d]=%.2f GiB (base=%s, %d layers), "
+            "HBM r4+r5=%.2f GiB, HBM GDN[%d]=%.2f GiB, HBM DraftSWA[%d]=%.2f GiB",
+            mode_name,
+            dev_idx,
+            eff_l1_blocks,
+            (l1_hbm_backing.numel() / (1024 ** 3)) if l1_hbm_backing is not None else 0.0,
+            eff_dva_blocks,
+            total_dva_bytes / (1024 ** 3),
+            hex(host_dva_base),
+            num_qsa_layers,
+            r45_backing.numel() / (1024 ** 3),
+            eff_gdn_blocks,
+            gdn_backing.numel() / (1024 ** 3),
+            eff_draft_blocks if draft_swa_total_bytes > 0 else 0,
+            draft_swa_total_bytes / (1024 ** 3),
+        )
         return kv_cache_raw_tensors
 
     def patched_reshape_kv_cache_v2(
@@ -946,43 +1228,60 @@ def _install_attn_utils_patch() -> None:
                 kv_cache_spec = layer_kv_cache_spec[layer_name]
                 meta = _DVA_ALLOC_META.get(layer_name)
                 if meta is None:
-                    raise RuntimeError(f"Missing QSA DVA allocation metadata for layer {layer_name}")
+                    raise RuntimeError(f"Missing QSA DVA v2 allocation metadata for layer {layer_name}")
                 raw_slab = kv_cache_raw_tensors[layer_name]
                 role = meta["role"]
 
                 if role == cc.QSA_MAIN:
                     assert isinstance(kv_cache_spec, FullAttentionSpec)
+                    mode = int(meta["kv_mode"])
                     kernel_pages = kv_cache_spec.block_size // kernel_block_size
                     max_phys_pages = meta["num_blocks"] * kernel_pages
                     l1_blocks = int(meta.get("l1_blocks", 0))
                     hbm_phys_pages = l1_blocks * kernel_pages
                     if hbm_phys_pages > 0:
-                        l1_off = int(meta["l1_offset"])
-                        l1_bytes = int(meta["l1_bytes"])
-                        half_bytes = l1_bytes // 2
-                        hbm_k = (
-                            raw_slab[l1_off : l1_off + half_bytes]
-                            .view(kv_cache_spec.dtype)
-                            .view(hbm_phys_pages, kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
-                        )
-                        hbm_v = (
-                            raw_slab[l1_off + half_bytes : l1_off + l1_bytes]
-                            .view(kv_cache_spec.dtype)
-                            .view(hbm_phys_pages, kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size_v)
-                        )
-                        hbm_k[:kernel_pages].zero_()
-                        hbm_v[:kernel_pages].zero_()
+                        k_off = int(meta["l1_k_offset"])
+                        k_bytes = int(meta["l1_k_bytes"])
+                        v_off = int(meta["l1_v_offset"])
+                        v_bytes = int(meta["l1_v_bytes"])
+                        if l1_is_bf16(mode):
+                            hbm_k = (
+                                raw_slab[k_off : k_off + k_bytes]
+                                .view(kv_cache_spec.dtype)
+                                .view(hbm_phys_pages, kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
+                            )
+                            hbm_v = (
+                                raw_slab[v_off : v_off + v_bytes]
+                                .view(kv_cache_spec.dtype)
+                                .view(hbm_phys_pages, kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size_v)
+                            )
+                            hbm_k[:kernel_pages].zero_()
+                            hbm_v[:kernel_pages].zero_()
+                        else:
+                            hbm_k = raw_slab[k_off : k_off + k_bytes].view(torch.uint8)
+                            hbm_v = raw_slab[v_off : v_off + v_bytes].view(torch.uint8)
+                            hbm_k[: kernel_pages * kernel_block_size * int(meta["l1_k_tok_bytes"])].zero_()
+                            hbm_v[: kernel_pages * kernel_block_size * int(meta["l1_v_tok_bytes"])].zero_()
                         QSA_DVA_REGISTRY[hbm_k.data_ptr()] = DvaLayerInfo(
                             dva_base=meta["dva_base"],
                             max_phys_pages=max_phys_pages,
                             num_kv_heads=kv_cache_spec.num_kv_heads,
                             head_dim=kv_cache_spec.head_size,
+                            kv_mode=mode,
                             hbm_k=hbm_k,
                             hbm_v=hbm_v,
                             hbm_k_addr=hbm_k.data_ptr(),
                             hbm_v_addr=hbm_v.data_ptr(),
                             hbm_phys_pages=hbm_phys_pages,
+                            l1_blocks=l1_blocks,
+                            block_size=int(meta["block_size"]),
+                            l1_k_tok_bytes=int(meta["l1_k_tok_bytes"]),
+                            l1_v_tok_bytes=int(meta["l1_v_tok_bytes"]),
+                            k_tok_bytes=int(meta["k_tok_bytes"]),
+                            v_tok_bytes=int(meta["v_tok_bytes"]),
+                            host_slab=meta.get("host_slab_slice"),
                         )
+                        _QSA_MAIN_V_PTRS.add(hbm_v.data_ptr())
                         kv_caches[layer_name] = (hbm_k, hbm_v)
                     else:
                         dummy_k = torch.zeros(
@@ -1000,7 +1299,16 @@ def _install_attn_utils_patch() -> None:
                             max_phys_pages=max_phys_pages,
                             num_kv_heads=kv_cache_spec.num_kv_heads,
                             head_dim=kv_cache_spec.head_size,
+                            kv_mode=mode,
+                            l1_blocks=0,
+                            block_size=int(meta["block_size"]),
+                            l1_k_tok_bytes=int(meta["l1_k_tok_bytes"]),
+                            l1_v_tok_bytes=int(meta["l1_v_tok_bytes"]),
+                            k_tok_bytes=int(meta["k_tok_bytes"]),
+                            v_tok_bytes=int(meta["v_tok_bytes"]),
+                            host_slab=meta.get("host_slab_slice"),
                         )
+                        _QSA_MAIN_V_PTRS.add(dummy_v.data_ptr())
                         kv_caches[layer_name] = (dummy_k, dummy_v)
                 elif role in (cc.QSA_RAW, cc.QSA_COMPRESSED):
                     assert isinstance(kv_cache_spec, AttentionSpec)
@@ -1050,10 +1358,50 @@ def _install_attn_utils_patch() -> None:
                         )
                     ]
                 elif role == cc.HIDDEN:
-                    dtype_size = get_dtype_size(kv_cache_spec.dtype)
-                    kv_caches[layer_name] = raw_slab.view(kv_cache_spec.dtype).view(
-                        meta["num_blocks"], kv_cache_spec.block_size, -1
-                    )
+                    if meta.get("is_draft_swa", False) and isinstance(kv_cache_spec, AttentionSpec):
+                        # DFlash2 sliding-window draft layers require standard 4D K/V tuple for FA3!
+                        page_stride_bytes = int(meta["page_stride_bytes"])
+                        n_draft_blocks = int(meta["num_blocks"])
+                        num_blocks_per_kv_block = kv_cache_spec.num_states // kernel_block_size
+                        kernel_num_blocks = n_draft_blocks * num_blocks_per_kv_block
+                        kv_cache_shape = group.backend.get_kv_cache_shape(
+                            kernel_num_blocks,
+                            kernel_block_size,
+                            kv_cache_spec.num_kv_heads,
+                            kv_cache_spec.head_size,
+                            (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto")
+                            if getattr(kv_cache_spec, "is_draft", False)
+                            else cache_dtype,
+                        )
+                        k_cache, v_cache = au._reshape_combined_attention_kv_cache(
+                            raw_slab,
+                            kv_cache_shape,
+                            kv_cache_spec.dtype,
+                            page_stride_bytes,
+                            num_blocks_per_kv_block,
+                        )
+                        kv_caches[layer_name] = (k_cache, v_cache)
+                    else:
+                        kv_caches[layer_name] = raw_slab.view(kv_cache_spec.dtype).view(
+                            meta["num_blocks"], kv_cache_spec.block_size, -1
+                        )
+
+                # Record group -> pool_kind and tensor -> (pool_kind, pool_num_blocks)
+                if role == cc.GDN:
+                    pool_kind = "gdn"
+                elif role == cc.PLE:
+                    pool_kind = f"ple_{group.kv_cache_group_id}"
+                elif role == cc.HIDDEN and meta.get("is_draft_swa", False):
+                    pool_kind = f"draft_swa_{group.kv_cache_group_id}"
+                else:
+                    pool_kind = "qsa"
+                _GROUP_POOL_KIND[group.kv_cache_group_id] = pool_kind
+                _POOL_NUM_BLOCKS[pool_kind] = int(meta["num_blocks"])
+                entry = kv_caches[layer_name]
+                t_list = (entry,) if isinstance(entry, torch.Tensor) else entry
+                for t in t_list:
+                    if isinstance(t, torch.Tensor):
+                        _TENSOR_POOL_META[t.data_ptr()] = (pool_kind, int(meta["num_blocks"]))
 
         for layer_name, target_layer_name in shared_kv_cache_layers.items():
             kv_caches[layer_name] = kv_caches[target_layer_name]
@@ -1091,7 +1439,7 @@ def _install_input_adapter_patch() -> None:
         num_kv_heads = int(layer.num_kv_heads)
         sppr = scratch_pages_per_row()
         signature = (
-            "gbsa_dva",
+            "gbsa_dva_v2",
             int(layer.num_heads),
             num_kv_heads,
             int(layer.head_dim),
@@ -1168,7 +1516,6 @@ def _install_qsa_impl_patch() -> None:
         T = int(query.shape[0])
         if T == 0:
             return output
-        # Fast single-launch in-graph path (zero Triton prep, zero per-layer metadata!)
         if T <= scratch.max_rows:
             n_pages = T * scratch.sppr
             sc_k = scratch.k[:n_pages]
@@ -1193,6 +1540,7 @@ def _install_qsa_impl_patch() -> None:
                 info.hbm_k_addr,
                 info.hbm_v_addr,
                 info.hbm_phys_pages,
+                info.kv_mode,
             )
             num_kv_heads = info.num_kv_heads
             if num_kv_heads > 1:
@@ -1241,7 +1589,7 @@ def _install_qsa_impl_patch() -> None:
             )
             output.copy_(result)
             return output
-        # Eager fallback chunk loop for oversized non-graph batches (e.g. warmup)
+        # Eager chunk fallback for oversized non-graph batches (> max_scratch_rows)
         for s in range(0, T, scratch.max_rows):
             e = min(s + scratch.max_rows, T)
             _run_dva_decode_span(
@@ -1270,9 +1618,8 @@ def _install_qsa_impl_patch() -> None:
         u_idx, u_cnt, u_exact = build_qsa_union_inputs_from_compact(
             compact_batch, prepared.visible_lengths, prepared.group_row_map
         )
-        # ZERO-COPY L1 HBM FAST PATH: if ALL active pages in this packed prefill batch live in L1 HBM,
-        # run stock _run_union_gbsa directly on (info.hbm_k, info.hbm_v) — 100% Pure HBM speed!
-        if info.hbm_phys_pages > 0 and info.hbm_k is not None and info.hbm_v is not None:
+        # Zero-copy L1 HBM fast path whenever L1 is uncompressed BF16 (mode 0 or hybrid modes 4..6)!
+        if l1_is_bf16(info.kv_mode) and info.hbm_phys_pages > 0 and info.hbm_k is not None and info.hbm_v is not None:
             max_sl = int(prepared.seq_lens.max().item()) if prepared.seq_lens.numel() > 0 else 0
             used_cols = max(1, min(int(prepared.block_table.shape[1]), (max_sl + 127) // 128))
             bt_used = prepared.block_table[:, :used_cols]
@@ -1291,7 +1638,6 @@ def _install_qsa_impl_patch() -> None:
                 )
                 return
 
-        # Per-request dispatch: L1-only requests still take zero-copy HBM; spilled requests use flat hybrid gather!
         q_starts = batch.query_starts
         g_cursor = 0
         for req_local_idx in range(len(q_starts) - 1):
@@ -1307,8 +1653,8 @@ def _install_qsa_impl_patch() -> None:
             req_u_exact = u_exact[:, g_cursor : g_cursor + n_g_req, :]
             g_cursor += n_g_req
 
-            if info.hbm_phys_pages > 0 and info.hbm_k is not None and info.hbm_v is not None:
-                req_sl_val = int(prepared.seq_lens[req_local_idx].item())
+            req_sl_val = int(prepared.seq_lens[req_local_idx].item())
+            if l1_is_bf16(info.kv_mode) and info.hbm_phys_pages > 0 and info.hbm_k is not None and info.hbm_v is not None:
                 req_cols = max(1, min(int(req_bt.numel()), (req_sl_val + 127) // 128))
                 if int(req_bt[:req_cols].max().item()) < info.hbm_phys_pages:
                     cu_q_req = torch.tensor([0, q_len], dtype=torch.int64, device=query_batch.device)
@@ -1327,21 +1673,33 @@ def _install_qsa_impl_patch() -> None:
                     )
                     continue
 
-            def _run_range(g0: int, g1: int) -> None:
+            # Iterative bounded work stack: frees temporary sort/index tensors before any split
+            # or GBSA call so 1M-context prefills with batch=8192 never stack-leak HBM.
+            max_init_groups = 512 if req_sl_val <= scratch.total_4tok_groups * 4 else 256
+            pending: list[tuple[int, int]] = []
+            for start_g in range(0, n_g_req, max_init_groups):
+                pending.append((start_g, min(start_g + max_init_groups, n_g_req)))
+            pending.reverse()
+
+            while pending:
+                g0, g1 = pending.pop()
                 sub_u_idx = req_u_idx[:, g0:g1, :]
                 valid_mask = sub_u_idx >= 0
                 valid_vals = sub_u_idx[valid_mask]
                 if valid_vals.numel() == 0:
-                    return
+                    del sub_u_idx, valid_mask, valid_vals
+                    continue
                 uniq_ids, inv = torch.unique(valid_vals, sorted=True, return_inverse=True)
                 n_uniq = int(uniq_ids.numel())
                 if n_uniq == 0:
-                    return
+                    del sub_u_idx, valid_mask, valid_vals, uniq_ids, inv
+                    continue
                 if n_uniq > scratch.total_4tok_groups and (g1 - g0) > 1:
+                    del sub_u_idx, valid_mask, valid_vals, uniq_ids, inv
                     mid = (g0 + g1) // 2
-                    _run_range(g0, mid)
-                    _run_range(mid, g1)
-                    return
+                    pending.append((mid, g1))
+                    pending.append((g0, mid))
+                    continue
                 need_pages = (n_uniq + 31) // 32
                 sc_k = scratch.k[:need_pages]
                 sc_v = scratch.v[:need_pages]
@@ -1355,9 +1713,11 @@ def _install_qsa_impl_patch() -> None:
                     info.hbm_k_addr,
                     info.hbm_v_addr,
                     info.hbm_phys_pages,
+                    info.kv_mode,
                 )
                 out_u_idx = torch.full_like(sub_u_idx, -1)
                 out_u_idx[valid_mask] = inv.to(torch.int32)
+                del sub_u_idx, valid_mask, valid_vals, uniq_ids, inv
                 q0 = qs + g0 * UNION_SIZE
                 q1 = min(qs + g1 * UNION_SIZE, qe)
                 sub_q_len = q1 - q0
@@ -1379,8 +1739,7 @@ def _install_qsa_impl_patch() -> None:
                     output_batch[q0:q1],
                     max_query_length=sub_q_len,
                 )
-
-            _run_range(0, n_g_req)
+                del out_u_idx, cu_q_sub, sl_sub
 
     def patched_do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
         info = QSA_DVA_REGISTRY.get(kv_cache[0].data_ptr())
@@ -1395,6 +1754,7 @@ def _install_qsa_impl_patch() -> None:
             info.hbm_k_addr,
             info.hbm_v_addr,
             info.hbm_phys_pages,
+            info.kv_mode,
         )
 
     def patched_dispatch_qsa(
@@ -1425,7 +1785,12 @@ def _install_qsa_impl_patch() -> None:
 
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
-            logger.info_once("QSA attention is using AscendC Host-DRAM DVA direct gather + CANN GBSA backend.")
+            mode_name, _, _ = kv_mode_chunk_bytes(info.kv_mode)
+            logger.info_once(
+                "QSA attention is using AscendC v2 SIMD Tiered DVA backend (kv_mode=%d [%s]).",
+                info.kv_mode,
+                mode_name,
+            )
             result = _run_dva_decode_span(
                 info,
                 scratch,
@@ -1442,7 +1807,6 @@ def _install_qsa_impl_patch() -> None:
                 result.masked_fill_(logical_positions[:num_tokens, None, None] < 0, 0)
             return result
 
-        # Mixed / Prefill batch: decode spans + chunk-deduplicated flat Union-8 prefill!
         for start, end in request_plan.decode_spans:
             _run_dva_decode_span(
                 info,
@@ -1493,34 +1857,18 @@ def _normalize_qwen4_reasoning_effort(value: Any) -> Any:
 
 
 def _install_qwen4_reasoning_effort_patch() -> None:
-    """Normalize standard cross-API ReasoningEffort values to Qwen4 native 4-tier scale.
-
-    vLLM exposes 7 standard effort levels (none/minimal/low/medium/high/xhigh/max) across
-    OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages, while Qwen4 native
-    Qwen4ChatEncoder accepts only (off/low/high/xhigh). Patch both Qwen4Renderer and
-    Qwen4Parser so top-level fields and chat_template_kwargs stay consistent across all APIs.
-    """
     import dataclasses
 
-    renderer_modules = (
-        "vllm_ascend.patch.platform._qwen4_frontend",
-        "vllm.renderers.qwen4",
-    )
-    parser_modules = (
-        "vllm_ascend.patch.platform._qwen4_frontend",
-        "vllm.parser.qwen4",
-    )
+    renderer_modules = ("vllm_ascend.patch.platform._qwen4_frontend", "vllm.renderers.qwen4")
+    parser_modules = ("vllm_ascend.patch.platform._qwen4_frontend", "vllm.parser.qwen4")
 
-    patched_renderers = 0
     for mod_name in renderer_modules:
         try:
             mod = __import__(mod_name, fromlist=["Qwen4Renderer"])
         except ImportError:
             continue
         renderer_cls = getattr(mod, "Qwen4Renderer", None)
-        if renderer_cls is None or getattr(
-            renderer_cls._apply_chat_template, "_qsa_dva_effort_patched", False
-        ):
+        if renderer_cls is None or getattr(renderer_cls._apply_chat_template, "_qsa_dva_effort_patched", False):
             continue
         orig_apply = renderer_cls._apply_chat_template
 
@@ -1533,27 +1881,21 @@ def _install_qwen4_reasoning_effort_patch() -> None:
                     if norm_effort != orig_effort:
                         new_kwargs = dict(raw_kwargs)
                         new_kwargs["reasoning_effort"] = norm_effort
-                        params = dataclasses.replace(
-                            params, chat_template_kwargs=new_kwargs
-                        )
+                        params = dataclasses.replace(params, chat_template_kwargs=new_kwargs)
                 return orig_fn(self, conversation, params)
 
             patched_apply_chat_template._qsa_dva_effort_patched = True  # type: ignore[attr-defined]
             return patched_apply_chat_template
 
         renderer_cls._apply_chat_template = _make_patched_apply(orig_apply)
-        patched_renderers += 1
 
-    patched_parsers = 0
     for mod_name in parser_modules:
         try:
             mod = __import__(mod_name, fromlist=["Qwen4Parser"])
         except ImportError:
             continue
         parser_cls = getattr(mod, "Qwen4Parser", None)
-        if parser_cls is None or getattr(
-            parser_cls.__init__, "_qsa_dva_effort_patched", False
-        ):
+        if parser_cls is None or getattr(parser_cls.__init__, "_qsa_dva_effort_patched", False):
             continue
         orig_init = parser_cls.__init__
 
@@ -1574,26 +1916,207 @@ def _install_qwen4_reasoning_effort_patch() -> None:
             return patched_parser_init
 
         parser_cls.__init__ = _make_patched_init(orig_init)
-        patched_parsers += 1
-
-    if patched_renderers or patched_parsers:
-        logger.info_once(
-            "Installed Qwen4 reasoning_effort normalization patch (renderers=%d, parsers=%d)",
-            patched_renderers,
-            patched_parsers,
-        )
 
 
-def install_platform() -> None:
-    global _INSTALLED_PLATFORM
-    if _INSTALLED_PLATFORM or not is_enabled():
+def _copy_qsa_main_blocks(info: DvaLayerInfo, copies: list[Any]) -> None:
+    """Copy QSA_MAIN KV blocks across L1 HBM (BF16 or compressed planar) and L2 DVA (4-tok interleaved K|V).
+
+    Handles hybrid modes (L1=BF16, L2=compressed) transparently via on-NPU transcode kernels
+    (kv_store for L1->L2, kv_gather_flat for L2->L1) while remaining safe under cyclic copies.
+    """
+    if not copies or info.block_size <= 0 or info.k_tok_bytes <= 0 or info.v_tok_bytes <= 0:
         return
-    _INSTALLED_PLATFORM = True
-    _install_cache_config_patch()
-    _install_coordinator_patch()
-    _install_qwen4_reasoning_effort_patch()
-    logger.info("Installed Qwen4 QSA Host-DRAM DVA platform patches (GB=%.1f, GDN_BLOCKS=%d)", dva_pool_gb(), gdn_hbm_blocks())
+    qsa_dva_ops = _load_qsa_dva_ops()
 
+    l1 = info.l1_blocks
+    n_grps = info.block_size // 4
+    kernel_pages = info.block_size // 128
+    l1_kg = 4 * (info.l1_k_tok_bytes or info.k_tok_bytes)
+    l1_vg = 4 * (info.l1_v_tok_bytes or info.v_tok_bytes)
+    l2_kg = 4 * info.k_tok_bytes
+    l2_vg = 4 * info.v_tok_bytes
+    hybrid = info.kv_mode >= 4
+
+    hbm_k_grps = (
+        info.hbm_k.view(torch.uint8).reshape(l1, n_grps, l1_kg)
+        if (l1 > 0 and info.hbm_k is not None)
+        else None
+    )
+    hbm_v_grps = (
+        info.hbm_v.view(torch.uint8).reshape(l1, n_grps, l1_vg)
+        if (l1 > 0 and info.hbm_v is not None)
+        else None
+    )
+    host_slab = info.host_slab  # (eff_dva_blocks, n_grps, l2_kg + l2_vg) uint8 pinned CPU or None
+    dev = info.hbm_k.device if info.hbm_k is not None else torch.device("npu")
+
+    if hybrid:
+        touches_host_slab = any(c.src_block_id >= l1 and c.dst_block_id >= l1 for c in copies)
+        if touches_host_slab:
+            torch.npu.current_stream().synchronize()
+        # Stage sources in target format (safe under cyclic copies).
+        staged_hyb: list[tuple[str, int, Any, Any]] = []
+        uniq_ids = None
+        for c in copies:
+            src = int(c.src_block_id)
+            dst = int(c.dst_block_id)
+            if src < l1 and dst < l1:
+                assert hbm_k_grps is not None and hbm_v_grps is not None
+                staged_hyb.append(("l1_l1", dst, hbm_k_grps[src].clone(), hbm_v_grps[src].clone()))
+            elif src >= l1 and dst >= l1:
+                assert host_slab is not None
+                staged_hyb.append(("l2_l2", dst, host_slab[src - l1].clone(), None))
+            elif src < l1 and dst >= l1:
+                assert info.hbm_k is not None and info.hbm_v is not None
+                k_src = info.hbm_k[src * kernel_pages : (src + 1) * kernel_pages].reshape(
+                    info.block_size, info.num_kv_heads, info.head_dim
+                ).clone()
+                v_src = info.hbm_v[src * kernel_pages : (src + 1) * kernel_pages].reshape(
+                    info.block_size, info.num_kv_heads, info.head_dim
+                ).clone()
+                staged_hyb.append(("l1_l2", dst, k_src, v_src))
+            else:
+                # L2 (compressed) -> L1 (BF16) via on-NPU kv_gather_flat
+                if uniq_ids is None:
+                    uniq_ids = torch.arange(n_grps, dtype=torch.int32, device=dev)
+                fake_bt = torch.arange(
+                    src * kernel_pages, (src + 1) * kernel_pages, dtype=torch.int32, device=dev
+                )
+                tmp_k = torch.empty((kernel_pages, 128, info.num_kv_heads, info.head_dim), dtype=torch.bfloat16, device=dev)
+                tmp_v = torch.empty((kernel_pages, 128, info.num_kv_heads, info.head_dim), dtype=torch.bfloat16, device=dev)
+                qsa_dva_ops.kv_gather_flat(
+                    uniq_ids, fake_bt, info.dva_base, info.max_phys_pages,
+                    tmp_k, tmp_v, info.hbm_k_addr, info.hbm_v_addr, info.hbm_phys_pages, info.kv_mode,
+                )
+                staged_hyb.append(("l2_l1", dst, tmp_k, tmp_v))
+
+        if any(k == "l2_l2" for k, _, _, _ in staged_hyb) and any(k == "l2_l1" for k, _, _, _ in staged_hyb):
+            torch.npu.current_stream().synchronize()
+
+        for kind, dst, a, b in staged_hyb:
+            if kind == "l1_l1":
+                assert hbm_k_grps is not None and hbm_v_grps is not None
+                hbm_k_grps[dst].copy_(a)
+                hbm_v_grps[dst].copy_(b)
+            elif kind == "l2_l2":
+                assert host_slab is not None
+                host_slab[dst - l1].copy_(a)
+            elif kind == "l1_l2":
+                dst_slots = torch.arange(dst * info.block_size, (dst + 1) * info.block_size, dtype=torch.int64, device=dev)
+                qsa_dva_ops.kv_store(
+                    a, b, dst_slots, info.dva_base, info.max_phys_pages,
+                    info.hbm_k_addr, info.hbm_v_addr, info.hbm_phys_pages, info.kv_mode,
+                )
+            else:
+                assert info.hbm_k is not None and info.hbm_v is not None
+                info.hbm_k[dst * kernel_pages : (dst + 1) * kernel_pages].copy_(a)
+                info.hbm_v[dst * kernel_pages : (dst + 1) * kernel_pages].copy_(b)
+        return
+
+    touches_l2 = any(c.src_block_id >= l1 or c.dst_block_id >= l1 for c in copies)
+    if touches_l2:
+        torch.npu.current_stream().synchronize()
+
+    # Non-hybrid modes (0..3): L1 and L2 share identical token compression format.
+    staged: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+    for c in copies:
+        src = int(c.src_block_id)
+        dst = int(c.dst_block_id)
+        if src < l1:
+            assert hbm_k_grps is not None and hbm_v_grps is not None
+            staged.append((dst, hbm_k_grps[src].clone(), hbm_v_grps[src].clone()))
+        else:
+            assert host_slab is not None
+            row = host_slab[src - l1]
+            staged.append((dst, row[:, :l2_kg].clone(), row[:, l2_kg : l2_kg + l2_vg].clone()))
+
+    for dst, sk, sv in staged:
+        if dst < l1:
+            assert hbm_k_grps is not None and hbm_v_grps is not None
+            if sk.device != hbm_k_grps.device:
+                hbm_k_grps[dst].copy_(sk.to(hbm_k_grps.device))
+                hbm_v_grps[dst].copy_(sv.to(hbm_v_grps.device))
+            else:
+                hbm_k_grps[dst].copy_(sk)
+                hbm_v_grps[dst].copy_(sv)
+        else:
+            assert host_slab is not None
+            l2_idx = dst - l1
+            if sk.device.type != "cpu":
+                host_slab[l2_idx, :, :l2_kg].copy_(sk.cpu())
+                host_slab[l2_idx, :, l2_kg : l2_kg + l2_vg].copy_(sv.cpu())
+            else:
+                host_slab[l2_idx, :, :l2_kg].copy_(sk)
+                host_slab[l2_idx, :, l2_kg : l2_kg + l2_vg].copy_(sv)
+
+
+def _install_cow_copy_patch() -> None:
+    """Route copy-on-write block copies per independent hybrid block pool."""
+    import vllm.v1.worker.gpu.model_runner as gpu_mr
+    import vllm_ascend.patch.worker.patch_model_runner as patch_mr
+    import vllm_ascend.worker.utils as asc_utils
+
+    orig_copy = asc_utils.copy_kv_cache_blocks_inplace
+
+    def patched_copy_kv_cache_blocks_inplace(kv_caches, num_blocks, kv_cache_block_copies):
+        if not is_enabled() or not kv_cache_block_copies or not _POOL_NUM_BLOCKS:
+            return orig_copy(kv_caches, num_blocks, kv_cache_block_copies)
+
+        copies_by_pool: dict[str, list[Any]] = {}
+        for c in kv_cache_block_copies:
+            gid = getattr(c, "kv_cache_group_id", -1)
+            pk = _GROUP_POOL_KIND.get(gid, "gdn") if gid >= 0 else "gdn"
+            copies_by_pool.setdefault(pk, []).append(c)
+
+        tensors_by_pool: dict[str, list[torch.Tensor]] = {}
+        qsa_infos: list[DvaLayerInfo] = []
+        seen_infos: set[int] = set()
+
+        for entry in kv_caches:
+            if entry is None:
+                continue
+            t_list = (entry,) if isinstance(entry, torch.Tensor) else entry
+            for t in t_list:
+                if t is None or not isinstance(t, torch.Tensor):
+                    continue
+                ptr = t.data_ptr()
+                if ptr in QSA_DVA_REGISTRY:
+                    if ptr not in seen_infos:
+                        seen_infos.add(ptr)
+                        qsa_infos.append(QSA_DVA_REGISTRY[ptr])
+                    continue
+                if ptr in _QSA_MAIN_V_PTRS:
+                    continue
+                meta = _TENSOR_POOL_META.get(ptr)
+                if meta is not None:
+                    tensors_by_pool.setdefault(meta[0], []).append(t)
+                else:
+                    # Extra tensors (e.g. replayssm_block_copy_tensors): match by dim 0 divisibility
+                    gdn_nb = _POOL_NUM_BLOCKS.get("gdn", 0)
+                    if gdn_nb > 0 and t.shape[0] % gdn_nb == 0 and t.shape[0] % num_blocks != 0:
+                        tensors_by_pool.setdefault("gdn", []).append(t)
+                    elif t.shape[0] % num_blocks == 0:
+                        tensors_by_pool.setdefault("qsa", []).append(t)
+
+        for pool_kind, pcopies in copies_by_pool.items():
+            if pool_kind == "qsa":
+                continue
+            ptensors = tensors_by_pool.get(pool_kind)
+            p_nb = _POOL_NUM_BLOCKS.get(pool_kind, 0)
+            if pcopies and ptensors and p_nb > 0:
+                orig_copy(ptensors, p_nb, pcopies)
+
+        qsa_copies = copies_by_pool.get("qsa")
+        if qsa_copies:
+            qsa_tensors = tensors_by_pool.get("qsa")
+            if qsa_tensors:
+                orig_copy(qsa_tensors, num_blocks, qsa_copies)
+            for info in qsa_infos:
+                _copy_qsa_main_blocks(info, qsa_copies)
+
+    asc_utils.copy_kv_cache_blocks_inplace = patched_copy_kv_cache_blocks_inplace
+    patch_mr.copy_kv_cache_blocks_inplace = patched_copy_kv_cache_blocks_inplace
+    gpu_mr.copy_kv_cache_blocks_inplace = patched_copy_kv_cache_blocks_inplace
 
 
 def _install_kv_zeroer_patch() -> None:
@@ -1606,14 +2129,13 @@ def _install_kv_zeroer_patch() -> None:
         if is_enabled() and _DVA_ALLOC_META:
             excl = set(kwargs.get("excluded_cache_components") or ())
             for ln, meta in _DVA_ALLOC_META.items():
-                if meta.get("role") == cc.QSA_MAIN:
+                if meta.get("role") in (cc.QSA_MAIN, cc.PLE) or meta.get("is_draft_swa", False):
                     excl.add((ln, 0))
                     excl.add((ln, 1))
             kwargs["excluded_cache_components"] = excl
         return orig_init(self, *args, **kwargs)
 
     v2_utils.AscendV2KVBlockZeroer.__init__ = patched_zeroer_init
-
 
 
 def _install_compiler_cache_safety_patch() -> None:
@@ -1648,7 +2170,7 @@ def _install_compiler_cache_safety_patch() -> None:
                     n_expected = len([x.strip() for x in m.group(1).split(",") if x.strip()])
                     if n_expected != n_placeholders:
                         logger.warning(
-                            "Detected mismatched npugraph_ex cache %s (expects %d args, graph has %d placeholders); purging and recompiling.",
+                            "Detected mismatched npugraph_ex cache %s (expects %d args, graph has %d placeholders); purging.",
                             path, n_expected, n_placeholders,
                         )
                         try:
@@ -1662,6 +2184,22 @@ def _install_compiler_cache_safety_patch() -> None:
     ci.npugraph_ex_compile = safe_npugraph_ex_compile
     ci.AscendCompiler.load = safe_load
 
+
+def install_platform() -> None:
+    global _INSTALLED_PLATFORM
+    if _INSTALLED_PLATFORM or not is_enabled():
+        return
+    _INSTALLED_PLATFORM = True
+    _install_cache_config_patch()
+    _install_coordinator_patch()
+    _install_qwen4_reasoning_effort_patch()
+    mode_name, _, _ = kv_mode_chunk_bytes()
+    logger.info(
+        "Installed Qwen4 QSA Tiered DVA v2 platform patches (mode=%s, GB=%.1f, L1=%d, GDN=%d, DraftSWA=%d)",
+        mode_name, dva_pool_gb(), hbm_l1_blocks(), gdn_hbm_blocks(), draft_hbm_blocks(),
+    )
+
+
 def install_worker() -> None:
     global _INSTALLED_WORKER
     if _INSTALLED_WORKER or not is_enabled():
@@ -1669,8 +2207,8 @@ def install_worker() -> None:
     _INSTALLED_WORKER = True
     install_platform()
     _install_attn_utils_patch()
-    _install_input_adapter_patch()
     _install_qsa_impl_patch()
     _install_kv_zeroer_patch()
+    _install_cow_copy_patch()
     _install_compiler_cache_safety_patch()
-    logger.info("Installed Qwen4 QSA Tiered L1-HBM + L2-Host-DVA worker patches (AscendC kernels active!)")
+    logger.info("Installed Qwen4 QSA Tiered DVA v2 worker patches (AscendC SIMD compressed kernels active!)")

@@ -30,7 +30,8 @@ void py_kv_store(
     int64_t max_phys_pages_signed,
     int64_t hbm_k_addr_signed,
     int64_t hbm_v_addr_signed,
-    int64_t hbm_phys_pages_signed)
+    int64_t hbm_phys_pages_signed,
+    int64_t kv_mode_signed)
 {
     at::Tensor key = inner_dims_contiguous(key_in) ? key_in : key_in.contiguous();
     at::Tensor value = inner_dims_contiguous(value_in) ? value_in : value_in.contiguous();
@@ -43,8 +44,15 @@ void py_kv_store(
     const uint32_t num_tokens = static_cast<uint32_t>(std::min<int64_t>(key.size(0), slot_mapping.numel()));
     if (num_tokens == 0 || max_phys_pages_signed <= 0) return;
 
-    const uint32_t token_bytes = static_cast<uint32_t>((key.numel() / key.size(0)) * key.element_size());
-    const uint32_t group_half_bytes = 4U * token_bytes;
+    const uint32_t token_elems = static_cast<uint32_t>(key.numel() / key.size(0));
+    const uint32_t kv_mode = static_cast<uint32_t>(kv_mode_signed);
+    if (kv_mode > 0U) {
+        TORCH_CHECK(key.scalar_type() == at::kBFloat16 && value.scalar_type() == at::kBFloat16,
+                    "Compressed kv_mode requires bfloat16 K/V inputs");
+        TORCH_CHECK(token_elems % 256U == 0U && token_elems <= 512U,
+                    "Compressed kv_mode requires token_elems in {256, 512}");
+    }
+
     const uint64_t key_row_stride_bytes = static_cast<uint64_t>(key.stride(0)) * static_cast<uint64_t>(key.element_size());
     const uint64_t val_row_stride_bytes = static_cast<uint64_t>(value.stride(0)) * static_cast<uint64_t>(value.element_size());
     const uint64_t dva_base = static_cast<uint64_t>(dva_base_signed);
@@ -64,13 +72,13 @@ void py_kv_store(
     uint32_t bdim = std::min<uint32_t>(kDefaultBlockDim, num_tokens);
 
     auto cb = [=]() -> int {
-        LaunchQsaDvaKvStore(
+        LaunchQsaDvaKvStoreV2(
             k_ptr, v_ptr, s_ptr, hk_ptr, hv_ptr, hbm_phys_pages,
-            dva_base, num_tokens, max_phys_pages, token_bytes, group_half_bytes,
+            dva_base, num_tokens, max_phys_pages, token_elems, kv_mode,
             key_row_stride_bytes, val_row_stride_bytes, slot_is_int32, bdim, npu_stream);
         return 0;
     };
-    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_store", cb);
+    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_store_v2", cb);
 }
 
 void py_kv_gather_decode(
@@ -89,7 +97,8 @@ void py_kv_gather_decode(
     int64_t scratch_pages_per_row,
     int64_t hbm_k_addr_signed,
     int64_t hbm_v_addr_signed,
-    int64_t hbm_phys_pages_signed)
+    int64_t hbm_phys_pages_signed,
+    int64_t kv_mode_signed)
 {
     at::Tensor compact_indices = (compact_indices_in.scalar_type() == at::kInt && compact_indices_in.stride(1) == 1)
         ? compact_indices_in : compact_indices_in.to(at::kInt).contiguous();
@@ -113,8 +122,8 @@ void py_kv_gather_decode(
     const uint32_t idx_row_stride = static_cast<uint32_t>(compact_indices.stride(0));
     const uint32_t table_cols = static_cast<uint32_t>(block_table.size(1));
     const uint32_t bt_row_stride = static_cast<uint32_t>(block_table.stride(0));
-    const uint32_t token_bytes = static_cast<uint32_t>(out_k.size(2) * out_k.size(3) * out_k.element_size());
-    const uint32_t group_half_bytes = 4U * token_bytes;
+    const uint32_t token_elems = static_cast<uint32_t>(out_k.size(2) * out_k.size(3));
+    const uint32_t kv_mode = static_cast<uint32_t>(kv_mode_signed);
     const uint64_t dva_base = static_cast<uint64_t>(dva_base_signed);
     const uint32_t max_phys_pages = static_cast<uint32_t>(max_phys_pages_signed);
     const uint32_t sppr = static_cast<uint32_t>(scratch_pages_per_row);
@@ -139,16 +148,16 @@ void py_kv_gather_decode(
     void *ol_ptr = out_visible_lens.data_ptr();
 
     auto cb = [=]() -> int {
-        LaunchQsaDvaKvGatherDecode(
+        LaunchQsaDvaKvGatherDecodeV2(
             ci_ptr, bt_ptr, tr_ptr, lp_ptr, sl_ptr,
             hk_ptr, hv_ptr, hbm_phys_pages, dva_base,
             ok_ptr, ov_ptr, oi_ptr, oc_ptr, ol_ptr,
             num_rows, num_reqs, groups_cap, idx_row_stride, table_cols, bt_row_stride,
-            max_phys_pages, sppr, token_bytes, group_half_bytes,
+            max_phys_pages, sppr, token_elems, kv_mode,
             kDefaultBlockDim, npu_stream);
         return 0;
     };
-    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_gather_decode", cb);
+    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_gather_decode_v2", cb);
 }
 
 void py_kv_gather_flat(
@@ -160,7 +169,8 @@ void py_kv_gather_flat(
     at::Tensor &scratch_v,
     int64_t hbm_k_addr_signed,
     int64_t hbm_v_addr_signed,
-    int64_t hbm_phys_pages_signed)
+    int64_t hbm_phys_pages_signed,
+    int64_t kv_mode_signed)
 {
     at::Tensor uniq = (unique_4tok_ids_in.scalar_type() == at::kInt && unique_4tok_ids_in.is_contiguous())
         ? unique_4tok_ids_in : unique_4tok_ids_in.to(at::kInt).contiguous();
@@ -171,8 +181,8 @@ void py_kv_gather_flat(
     const uint32_t num_unique = static_cast<uint32_t>(uniq.numel());
     if (num_unique == 0 || max_phys_pages_signed <= 0) return;
     const uint32_t table_cols = static_cast<uint32_t>(bt.numel());
-    const uint32_t token_bytes = static_cast<uint32_t>(scratch_k.size(2) * scratch_k.size(3) * scratch_k.element_size());
-    const uint32_t group_half_bytes = 4U * token_bytes;
+    const uint32_t token_elems = static_cast<uint32_t>(scratch_k.size(2) * scratch_k.size(3));
+    const uint32_t kv_mode = static_cast<uint32_t>(kv_mode_signed);
     const uint64_t dva_base = static_cast<uint64_t>(dva_base_signed);
     const uint32_t max_phys_pages = static_cast<uint32_t>(max_phys_pages_signed);
     void *hk_ptr = reinterpret_cast<void *>(static_cast<uint64_t>(hbm_k_addr_signed));
@@ -191,84 +201,38 @@ void py_kv_gather_flat(
     uint32_t bdim = std::min<uint32_t>(kDefaultBlockDim, num_unique);
 
     auto cb = [=]() -> int {
-        LaunchQsaDvaKvGatherFlat(
+        LaunchQsaDvaKvGatherFlatV2(
             u_ptr, bt_ptr, hk_ptr, hv_ptr, hbm_phys_pages, dva_base, sk_ptr, sv_ptr,
-            num_unique, table_cols, max_phys_pages, token_bytes, group_half_bytes,
+            num_unique, table_cols, max_phys_pages, token_elems, kv_mode,
             bdim, npu_stream);
         return 0;
     };
-    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_gather_flat", cb);
-}
-
-void py_kv_gather_union(
-    const at::Tensor &union_idx_in,
-    const at::Tensor &union_count_in,
-    const at::Tensor &req_block_table_in,
-    int64_t dva_base_signed,
-    int64_t max_phys_pages_signed,
-    at::Tensor &scratch_k,
-    at::Tensor &scratch_v,
-    at::Tensor &out_union_idx,
-    int64_t max_u_per_group)
-{
-    at::Tensor union_idx = union_idx_in.to(at::kInt).contiguous();
-    at::Tensor union_count = union_count_in.to(at::kInt).contiguous();
-    at::Tensor req_bt = req_block_table_in.to(at::kInt).contiguous();
-    TORCH_CHECK(scratch_k.is_contiguous() && scratch_v.is_contiguous() && out_union_idx.is_contiguous(),
-                "scratch/out tensors must be contiguous");
-    const uint32_t num_groups = static_cast<uint32_t>(union_idx.size(1));
-    const uint32_t width = static_cast<uint32_t>(union_idx.size(2));
-    if (num_groups == 0 || width == 0 || max_phys_pages_signed <= 0 || max_u_per_group <= 0) return;
-    const uint32_t table_cols = static_cast<uint32_t>(req_bt.numel());
-    const uint32_t token_bytes = static_cast<uint32_t>(scratch_k.size(2) * scratch_k.size(3) * scratch_k.element_size());
-    const uint32_t group_half_bytes = 4U * token_bytes;
-    const uint64_t dva_base = static_cast<uint64_t>(dva_base_signed);
-    const uint32_t max_phys_pages = static_cast<uint32_t>(max_phys_pages_signed);
-    const uint32_t max_u = static_cast<uint32_t>(max_u_per_group);
-    const int dev_idx = scratch_k.device().index();
-
-    c10_npu::OptionalNPUGuard guard(scratch_k.device());
-    auto stream = c10_npu::getCurrentNPUStream(dev_idx);
-    void *npu_stream = stream.stream(false);
-
-    void *ui_ptr = union_idx.data_ptr();
-    void *uc_ptr = union_count.data_ptr();
-    void *bt_ptr = req_bt.data_ptr();
-    void *sk_ptr = scratch_k.data_ptr();
-    void *sv_ptr = scratch_v.data_ptr();
-    void *ou_ptr = out_union_idx.data_ptr();
-
-    auto cb = [=]() -> int {
-        LaunchQsaDvaKvGatherUnion(
-            ui_ptr, uc_ptr, bt_ptr, dva_base, sk_ptr, sv_ptr, ou_ptr,
-            num_groups, width, table_cols, max_phys_pages, max_u,
-            token_bytes, group_half_bytes, kDefaultBlockDim, npu_stream);
-        return 0;
-    };
-    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_gather_union", cb);
+    at_npu::native::OpCommand::RunOpApiV2("qsa_dva_kv_gather_flat_v2", cb);
 }
 
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("kv_store", &py_kv_store,
-          "Hybrid L1 HBM + L2 Host DVA KV store",
+          "Hybrid L1 HBM + L2 Host DVA compressed/BF16 KV store (v2)",
           py::arg("key"), py::arg("value"), py::arg("slot_mapping"),
           py::arg("dva_base"), py::arg("max_phys_pages"),
-          py::arg("hbm_k_addr") = 0, py::arg("hbm_v_addr") = 0, py::arg("hbm_phys_pages") = 0);
+          py::arg("hbm_k_addr") = 0, py::arg("hbm_v_addr") = 0, py::arg("hbm_phys_pages") = 0,
+          py::arg("kv_mode") = 0);
     m.def("kv_gather_decode", &py_kv_gather_decode,
-          "Hybrid L1 HBM + L2 Host DVA decode sparse gather + direct GBSA outputs",
+          "Adaptive 2D pipelined L1/L2 compressed/BF16 decode sparse gather (v2)",
           py::arg("compact_indices"), py::arg("block_table"), py::arg("token_to_req"),
           py::arg("logical_positions"), py::arg("seq_lens"),
           py::arg("dva_base"), py::arg("max_phys_pages"),
           py::arg("out_k"), py::arg("out_v"), py::arg("out_sparse_idx"),
           py::arg("out_sparse_count"), py::arg("out_visible_lens"), py::arg("scratch_pages_per_row"),
-          py::arg("hbm_k_addr") = 0, py::arg("hbm_v_addr") = 0, py::arg("hbm_phys_pages") = 0);
+          py::arg("hbm_k_addr") = 0, py::arg("hbm_v_addr") = 0, py::arg("hbm_phys_pages") = 0,
+          py::arg("kv_mode") = 0);
     m.def("kv_gather_flat", &py_kv_gather_flat,
-          "Hybrid L1 HBM + L2 Host DVA flat deduplicated gather for mixed chunked prefill",
+          "Pipelined L1/L2 compressed/BF16 flat deduplicated gather (v2)",
           py::arg("unique_4tok_ids"), py::arg("req_block_table"),
           py::arg("dva_base"), py::arg("max_phys_pages"),
           py::arg("scratch_k"), py::arg("scratch_v"),
-          py::arg("hbm_k_addr") = 0, py::arg("hbm_v_addr") = 0, py::arg("hbm_phys_pages") = 0);
-    m.def("kv_gather_union", &py_kv_gather_union, "Legacy per-group Host DVA->NPU Union-8 sparse gather");
+          py::arg("hbm_k_addr") = 0, py::arg("hbm_v_addr") = 0, py::arg("hbm_phys_pages") = 0,
+          py::arg("kv_mode") = 0);
 }

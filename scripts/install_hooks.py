@@ -70,8 +70,24 @@ def install_memfabric_shim_if_needed() -> None:
     print(f"[install_hooks] Installed SoC-agnostic MemFabric shim -> {mf_lib} ({mf_lib.stat().st_size} bytes)")
 
 
+def apply_framework_patches() -> None:
+    patch_script = ROOT_DIR / "scripts" / "apply_qwen4_opt_patches.py"
+    if not patch_script.is_file():
+        return
+    if os.environ.get("QWEN4_QSA_SKIP_FRAMEWORK_PATCHES", "0") == "1":
+        print("[install_hooks] Skipping framework patches (QWEN4_QSA_SKIP_FRAMEWORK_PATCHES=1)")
+        return
+    spec = importlib.util.spec_from_file_location("_qwen4_opt_patches", str(patch_script))
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.main()
+
+
 def main() -> None:
     os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    apply_framework_patches()
     wire_vllm_ascend_hooks()
     install_memfabric_shim_if_needed()
     print("[install_hooks] Done!")

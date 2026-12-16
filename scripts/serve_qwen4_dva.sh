@@ -1,31 +1,88 @@
 #!/bin/bash
-# Universal in-container vLLM launcher for Qwen4-35B-A3B (W4A8 & BF16)
-# with Tiered L1 HBM + L2 Host-DRAM DVA Sparse KV Offload on Atlas 800I/T A2 (Ascend 910B1-B4).
+# Universal in-container vLLM launcher for Qwen4-35B-A3B (W4A8 / W4A8+W8A8-GDN / BF16)
+# with v2 Tiered L1-HBM + L2-Host-DRAM DVA Sparse KV Offload & DFlash2 on Atlas 800I/T A2 (910B1-B4).
+#
+# Presets (QWEN4_PRESET):
+#   balanced (default): Pure BF16 KV (kv_mode=0, 100% bit-exact) + MTP-3 (v1 backward-compatible)
+#   extreme           : Champion v3 — HYB_K4V4 (kv_mode=6: Zero-Copy BF16 L1 + WHT-32 4-bit L2 3.20x)
+#                       + BF16 GDN SSM + GDN[864] (36 running reqs) + batch=8192 + max_num_seqs=128
+#                       + DFlash2-7 (when QWEN4_DFLASH_PATH is set)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLUGIN_ROOT="${QWEN4_QSA_DVA_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 
+# Ensure custom OPP paths for fla_npu (GDN causal_conv1d) and vllm_ascend (qsa_union_inputs)
+if [[ -z "${ASCEND_CUSTOM_OPP_PATH:-}" ]]; then
+  _FLA_OPP="$(TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import os, importlib.util; s=importlib.util.find_spec("fla_npu"); print(os.path.join(os.path.dirname(s.origin), "opp", "vendors", "fla_npu_transformer")) if s and s.origin else print("")' 2>/dev/null || true)"
+  _VA_OPP="$(TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import os, importlib.util; s=importlib.util.find_spec("vllm_ascend"); print(os.path.join(os.path.dirname(s.origin), "_cann_ops_custom", "vendors", "custom_transformer")) if s and s.origin else print("")' 2>/dev/null || true)"
+  _OPP_LIST=()
+  [[ -n "${_FLA_OPP}" && -d "${_FLA_OPP}" ]] && _OPP_LIST+=("${_FLA_OPP}")
+  [[ -n "${_VA_OPP}" && -d "${_VA_OPP}" ]] && _OPP_LIST+=("${_VA_OPP}")
+  if [[ "${#_OPP_LIST[@]}" -gt 0 ]]; then
+    export ASCEND_CUSTOM_OPP_PATH="$(IFS=:; echo "${_OPP_LIST[*]}")"
+  fi
+fi
+
+PRESET="${QWEN4_PRESET:-balanced}"
 MODEL_PATH="${QWEN4_MODEL_PATH:-/models/target}"
+DFLASH_PATH="${QWEN4_DFLASH_PATH:-}"
 PORT="${QWEN4_PORT:-8000}"
 SERVED_MODEL_NAME="${QWEN4_SERVED_MODEL_NAME:-Qwen4-35B-A3B-w4a8}"
 TP_SIZE="${QWEN4_TP_SIZE:-2}"
 MAX_MODEL_LEN="${QWEN4_MAX_MODEL_LEN:-1048576}"
-MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-32}"
-MAX_NUM_BATCHED_TOKENS="${QWEN4_MAX_NUM_BATCHED_TOKENS:-4096}"
-GPU_MEM_UTIL="${QWEN4_GPU_MEM_UTIL:-0.90}"
-USE_MTP="${QWEN4_USE_MTP:-1}"
-SPECULATIVE_TOKENS="${QWEN4_SPECULATIVE_TOKENS:-3}"
 QUANTIZATION="${QWEN4_QUANTIZATION:-ascend}"   # "ascend" for W4A8, "none" for official BF16
+
+if [[ "${PRESET}" == "extreme" ]]; then
+  MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-128}"
+  MAX_NUM_BATCHED_TOKENS="${QWEN4_MAX_NUM_BATCHED_TOKENS:-8192}"
+  GPU_MEM_UTIL="${QWEN4_GPU_MEM_UTIL:-0.92}"
+  MAMBA_SSM_DTYPE="${QWEN4_MAMBA_SSM_DTYPE:-bfloat16}"
+  export QWEN4_QSA_KV_MODE="${QWEN4_QSA_KV_MODE:-6}"
+  export QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-864}"
+  export QWEN4_QSA_DVA_PLE_BLOCKS="${QWEN4_QSA_DVA_PLE_BLOCKS:-1024}"
+  export QWEN4_QSA_DVA_DRAFT_BLOCKS="${QWEN4_QSA_DVA_DRAFT_BLOCKS:-1536}"
+  export QWEN4_QSA_DVA_SCRATCH_ROWS="${QWEN4_QSA_DVA_SCRATCH_ROWS:-320}"
+  export QWEN4_QSA_DVA_SCRATCH_MB="${QWEN4_QSA_DVA_SCRATCH_MB:-768}"
+  CUDAGRAPH_SIZES="${QWEN4_CUDAGRAPH_SIZES:-[1,2,4,8,16,24,32,48,64,96,128,192,256,320]}"
+  if [[ -n "${DFLASH_PATH}" && -d "${DFLASH_PATH}" ]]; then
+    SPEC_MODE="${QWEN4_SPEC_MODE:-dflash}"
+    SPECULATIVE_TOKENS="${QWEN4_SPECULATIVE_TOKENS:-7}"
+  else
+    SPEC_MODE="${QWEN4_SPEC_MODE:-mtp}"
+    SPECULATIVE_TOKENS="${QWEN4_SPECULATIVE_TOKENS:-3}"
+  fi
+else
+  MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-32}"
+  MAX_NUM_BATCHED_TOKENS="${QWEN4_MAX_NUM_BATCHED_TOKENS:-4096}"
+  GPU_MEM_UTIL="${QWEN4_GPU_MEM_UTIL:-0.90}"
+  MAMBA_SSM_DTYPE="${QWEN4_MAMBA_SSM_DTYPE:-auto}"
+  export QWEN4_QSA_KV_MODE="${QWEN4_QSA_KV_MODE:-0}"
+  export QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-384}"
+  export QWEN4_QSA_DVA_PLE_BLOCKS="${QWEN4_QSA_DVA_PLE_BLOCKS:-1024}"
+  export QWEN4_QSA_DVA_DRAFT_BLOCKS="${QWEN4_QSA_DVA_DRAFT_BLOCKS:-1536}"
+  export QWEN4_QSA_DVA_SCRATCH_ROWS="${QWEN4_QSA_DVA_SCRATCH_ROWS:-256}"
+  CUDAGRAPH_SIZES="${QWEN4_CUDAGRAPH_SIZES:-}"
+  USE_MTP="${QWEN4_USE_MTP:-1}"
+  if [[ -n "${QWEN4_SPEC_MODE:-}" ]]; then
+    SPEC_MODE="${QWEN4_SPEC_MODE}"
+  elif [[ -n "${DFLASH_PATH}" && -d "${DFLASH_PATH}" ]]; then
+    SPEC_MODE="dflash"
+  elif [[ "${USE_MTP}" == "1" ]]; then
+    SPEC_MODE="mtp"
+  else
+    SPEC_MODE="none"
+  fi
+  SPECULATIVE_TOKENS="${QWEN4_SPECULATIVE_TOKENS:-$([[ "${SPEC_MODE}" == "dflash" ]] && echo 7 || echo 3)}"
+fi
 
 # Tiered L1 HBM + L2 Host-DRAM DVA controls
 export QWEN4_QSA_DVA_OFFLOAD="${QWEN4_QSA_DVA_OFFLOAD:-1}"
 export QWEN4_QSA_DVA_GB="${QWEN4_QSA_DVA_GB:-36}"
 export QWEN4_QSA_DVA_HBM_BLOCKS="${QWEN4_QSA_DVA_HBM_BLOCKS:-auto}"
-export QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-384}"
-export QWEN4_QSA_DVA_SCRATCH_ROWS="${QWEN4_QSA_DVA_SCRATCH_ROWS:-128}"
 export QWEN4_QSA_DVA_KV_MEMORY_BYTES="${QWEN4_QSA_DVA_KV_MEMORY_BYTES:-auto}"
 
+export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-1}"
 export HCCL_IF_IP="${HCCL_IF_IP:-$(hostname -I | awk '{print $1}')}"
 export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-4800}"
 
@@ -45,47 +102,67 @@ detect_hbm_gib() {
 
 if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
   export PYTHONPATH="${PLUGIN_ROOT}:${PYTHONPATH:-}"
-  # Ensure hooks & pure-C MemFabric shim are wired (idempotent, ~0.2s)
+  # Ensure framework patches, plugin hooks & pure-C MemFabric shim are wired (idempotent, ~0.2s)
   python3 "${PLUGIN_ROOT}/scripts/install_hooks.py"
 
-  # Resolve "auto" L1 HBM tier & KV memory budget based on card HBM (32GB vs 64GB), TP, and quant mode
   HBM_GIB="$(detect_hbm_gib)"
   if [[ "${QWEN4_QSA_DVA_HBM_BLOCKS}" == "auto" ]]; then
-    if [[ "${HBM_GIB}" == "32" ]]; then
-      if [[ "${QUANTIZATION}" != "none" ]]; then
-        if [[ "${TP_SIZE}" -le 2 ]]; then
-          QWEN4_QSA_DVA_HBM_BLOCKS=320      # ~3.87 GiB/card (~369K tok L1 HBM + ~1.5 GiB peak margin)
+    if [[ "${PRESET}" == "extreme" ]]; then
+      if [[ "${HBM_GIB}" == "32" ]]; then
+        if [[ "${QUANTIZATION}" != "none" && "${TP_SIZE}" -le 2 ]]; then
+          QWEN4_QSA_DVA_HBM_BLOCKS=192      # 1.41 GiB/card (~147K zero-copy BF16 L1 + ~5.74M L2 WHT-4b!)
           [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=12348030976  # 11.5 GiB
-        else
-          QWEN4_QSA_DVA_HBM_BLOCKS=720      # ~8.70 GiB/card (~829K tok L1 HBM on 4x32GB W4A8)
+        elif [[ "${QUANTIZATION}" != "none" ]]; then
+          QWEN4_QSA_DVA_HBM_BLOCKS=512
           [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=17179869184  # 16.0 GiB
+        else
+          QWEN4_QSA_DVA_HBM_BLOCKS=0
+          [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
         fi
       else
-        # 4x32GB Official BF16: weights ~18.7 GiB/card -> use pure L2 DVA to unlock 1M & 3M+ KV!
-        QWEN4_QSA_DVA_HBM_BLOCKS=0
-        QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-256}"
-        [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
-      fi
-    else
-      # 64GB Ascend 910B1 / 910B2 / 910B2C / 910B3 / 910B4-1 (Atlas 800T/I A2 64GB)
-      if [[ "${QUANTIZATION}" != "none" ]]; then
-        if [[ "${TP_SIZE}" -eq 1 ]]; then
-          QWEN4_QSA_DVA_HBM_BLOCKS=640      # ~15.4 GiB (H_kv=2, ~737K tok L1 HBM on 1x64GB W4A8)
-          [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=30064771072  # 28.0 GiB
-        elif [[ "${TP_SIZE}" -eq 2 ]]; then
-          QWEN4_QSA_DVA_HBM_BLOCKS=1800     # ~21.8 GiB/card (~2.07M tok L1 HBM on 2x64GB W4A8!)
+        if [[ "${QUANTIZATION}" != "none" && "${TP_SIZE}" -eq 2 ]]; then
+          QWEN4_QSA_DVA_HBM_BLOCKS=1536     # ~1.18M zero-copy BF16 L1 on 2x64GB!
           [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=38654705664  # 36.0 GiB
         else
-          QWEN4_QSA_DVA_HBM_BLOCKS=2400
+          QWEN4_QSA_DVA_HBM_BLOCKS=512
+          [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
+        fi
+      fi
+    else
+      if [[ "${HBM_GIB}" == "32" ]]; then
+        if [[ "${QUANTIZATION}" != "none" ]]; then
+          if [[ "${TP_SIZE}" -le 2 ]]; then
+            QWEN4_QSA_DVA_HBM_BLOCKS=320
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=12348030976  # 11.5 GiB
+          else
+            QWEN4_QSA_DVA_HBM_BLOCKS=720
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=17179869184  # 16.0 GiB
+          fi
+        else
+          QWEN4_QSA_DVA_HBM_BLOCKS=0
+          QWEN4_QSA_DVA_GDN_BLOCKS="${QWEN4_QSA_DVA_GDN_BLOCKS:-256}"
           [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
         fi
       else
-        if [[ "${TP_SIZE}" -eq 2 ]]; then
-          QWEN4_QSA_DVA_HBM_BLOCKS=800      # ~9.7 GiB/card (~922K tok L1 HBM on 2x64GB BF16)
-          [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=21474836480  # 20.0 GiB
+        if [[ "${QUANTIZATION}" != "none" ]]; then
+          if [[ "${TP_SIZE}" -eq 1 ]]; then
+            QWEN4_QSA_DVA_HBM_BLOCKS=640
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=30064771072
+          elif [[ "${TP_SIZE}" -eq 2 ]]; then
+            QWEN4_QSA_DVA_HBM_BLOCKS=1800
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=38654705664
+          else
+            QWEN4_QSA_DVA_HBM_BLOCKS=2400
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
+          fi
         else
-          QWEN4_QSA_DVA_HBM_BLOCKS=1600
-          [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
+          if [[ "${TP_SIZE}" -eq 2 ]]; then
+            QWEN4_QSA_DVA_HBM_BLOCKS=800
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=21474836480
+          else
+            QWEN4_QSA_DVA_HBM_BLOCKS=1600
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
+          fi
         fi
       fi
     fi
@@ -94,7 +171,7 @@ if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
     QWEN4_QSA_DVA_KV_MEMORY_BYTES=""
   fi
   export QWEN4_QSA_DVA_HBM_BLOCKS QWEN4_QSA_DVA_GDN_BLOCKS QWEN4_QSA_DVA_KV_MEMORY_BYTES
-  echo "[serve_qwen4_dva] Detected ${HBM_GIB}GB/card, TP=${TP_SIZE}, quant=${QUANTIZATION} -> L1 HBM_BLOCKS=${QWEN4_QSA_DVA_HBM_BLOCKS}, L2 DVA=${QWEN4_QSA_DVA_GB}GB/card, GDN_BLOCKS=${QWEN4_QSA_DVA_GDN_BLOCKS}, KV_BYTES=${QWEN4_QSA_DVA_KV_MEMORY_BYTES:-profiling}"
+  echo "[serve_qwen4_dva] preset=${PRESET}, ${HBM_GIB}GB/card, TP=${TP_SIZE}, quant=${QUANTIZATION}, kv_mode=${QWEN4_QSA_KV_MODE}, spec=${SPEC_MODE}:${SPECULATIVE_TOKENS}, ssm=${MAMBA_SSM_DTYPE} -> L1=${QWEN4_QSA_DVA_HBM_BLOCKS}, L2=${QWEN4_QSA_DVA_GB}GB/card, GDN=${QWEN4_QSA_DVA_GDN_BLOCKS}, scratch=${QWEN4_QSA_DVA_SCRATCH_ROWS}, KV_BYTES=${QWEN4_QSA_DVA_KV_MEMORY_BYTES:-profiling}"
 fi
 
 read -r -a SERVED_NAME_ARGS <<< "${SERVED_MODEL_NAME}"
@@ -106,19 +183,35 @@ fi
 if [[ "${TP_SIZE}" -gt 1 ]]; then
   extra_args+=(--enable-expert-parallel)
 fi
-if [[ "${USE_MTP}" == "1" ]]; then
+if [[ "${SPEC_MODE}" == "dflash" ]]; then
+  if [[ -z "${DFLASH_PATH}" || ! -d "${DFLASH_PATH}" ]]; then
+    echo "[serve_qwen4_dva] ERROR: SPEC_MODE=dflash requires QWEN4_DFLASH_PATH pointing to Qwen4-35B-A3B-Dflash2" >&2
+    exit 1
+  fi
+  spec_cfg=$(printf '{"method":"dflash","model":"%s","num_speculative_tokens":%s}' "${DFLASH_PATH}" "${SPECULATIVE_TOKENS}")
+  extra_args+=(--speculative-config "${spec_cfg}")
+elif [[ "${SPEC_MODE}" == "mtp" ]]; then
   spec_cfg=$(printf '{"method":"mtp","num_speculative_tokens":%s}' "${SPECULATIVE_TOKENS}")
   extra_args+=(--speculative-config "${spec_cfg}")
 fi
+if [[ -n "${MAMBA_SSM_DTYPE}" && "${MAMBA_SSM_DTYPE}" != "auto" ]]; then
+  extra_args+=(--mamba-ssm-cache-dtype "${MAMBA_SSM_DTYPE}")
+fi
 
-# Normalize standard 7-tier OpenAI/Anthropic ReasoningEffort values to Qwen4 native 4-tier scale
-# (off / low / high / xhigh). Leave "none" unmapped here so vLLM sets enable_thinking=False
-# and Qwen4Renderer maps "none" -> "off" cleanly without triggering conflict thinking settings.
 DEFAULT_REASONING_EFFORT_MAP='{"minimal":"low","medium":"high","max":"xhigh"}'
 QWEN4_REASONING_EFFORT_MAP="${QWEN4_REASONING_EFFORT_MAP-$DEFAULT_REASONING_EFFORT_MAP}"
 if [[ -n "${QWEN4_REASONING_EFFORT_MAP}" ]]; then
   extra_args+=(--reasoning-effort-map "${QWEN4_REASONING_EFFORT_MAP}")
 fi
+
+if [[ -n "${CUDAGRAPH_SIZES}" ]]; then
+  COMPILATION_CFG=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":%s}' "${CUDAGRAPH_SIZES}")
+else
+  COMPILATION_CFG='{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+fi
+
+ENABLE_CPU_BINDING="${QWEN4_ENABLE_CPU_BINDING:-$([[ "${PRESET}" == "extreme" ]] && echo false || echo true)}"
+ADDITIONAL_CFG=$(printf '{"enable_cpu_binding":%s,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' "${ENABLE_CPU_BINDING}")
 
 mem_args=(--gpu-memory-utilization "${GPU_MEM_UTIL}")
 if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
@@ -150,6 +243,6 @@ exec vllm serve "${MODEL_PATH}" \
   --tool-call-parser qwen4 \
   --reasoning-parser qwen4 \
   --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-  --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+  --compilation-config "${COMPILATION_CFG}" \
+  --additional-config "${ADDITIONAL_CFG}" \
   "${extra_args[@]}"
