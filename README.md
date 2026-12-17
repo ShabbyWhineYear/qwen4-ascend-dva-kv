@@ -5,6 +5,13 @@
 [![KV Engine: BF16 / Hybrid WHT-4bit](https://img.shields.io/badge/KV%20Engine-BF16%20%2F%20Hybrid%20WHT--4bit%20(3.20x)-brightgreen.svg)]()
 [![GDN RecoverSSM: Cube-WY + 1024-tok ACLGraph](https://img.shields.io/badge/GDN%20RecoverSSM-Cube--WY%202.37x%20%2B%201024--tok%20ACLGraph-orange.svg)]()
 
+> ⚠️ **【2026-12-18 重要稳定性更新 · 已修复 2×32GB 多模态高分辨图片 OOM（含次生 `Encoder cache miss`）与 `extreme` 768-token 边界异常】**
+>
+> **如果你此前在 `2×32GB`（910B4）上发送高分辨率图片 / 高并发图文请求时遇到 `torch.OutOfMemoryError: NPU out of memory`（位于 `qwen3_vl.py` / `_run_vit_fia`）或次生报错 `RuntimeError: Encoder cache miss`，现已发布免重拉镜像的直接修复：**
+> - **多模态 OOM 修复**：`scripts/serve_qwen4_dva.sh` 与 `scripts/start_docker.sh` 现默认注入 **`MM_MAX_PIXELS=2097152`**（`--mm-processor-kwargs '{"size":{"longest_edge":2097152,"shortest_edge":65536}}'`，单图上限 `~1448×1448` / `2,048` 视觉 token，Encoder cache 预算减半至 `8,192`；需原图极限分辨率可设 `MM_MAX_PIXELS=0`），并将 `2×32GB` 默认 `auto` 调整为更稳妥的多模态安全余量（`extreme`: `HBM_BLOCKS=192 / KV_MEMORY_BYTES=7.5 GiB`，实测 24 路并发 3000×4000 高清图 24/24 HTTP 200 零 OOM；`balanced`: `HBM_BLOCKS=200 / KV_MEMORY_BYTES=10.0 GiB`，总 KV `~3.57M`；纯文本极限压测仍可显式传 `HBM_BLOCKS=352 KV_MEMORY_BYTES=11811160064` 或 `HBM_BLOCKS=360 KV_MEMORY_BYTES=12884901888`）。
+> - **`extreme` (`--use-replayssm`) 768-token 边界保护**：当 `USE_REPLAYSSM=1` 时默认切换 `--no-enable-prefix-caching --mamba-cache-mode none`（避免解码跨过 `768` 块边界时 `align` 缓存破坏 GDN/PLE 状态；可通过 `ENABLE_PREFIX_CACHING=0|1` 手动控制）。
+> - **升级方式**：只需 `git pull` 更新脚本并重启容器（`scripts/start_docker.sh` 现已自动将本地 `serve_qwen4_dva.sh` 挂载覆盖进容器，**无需重新拉取 Docker 镜像**）。
+
 > **借鉴 [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) 的冷热分层稀疏 KV 卸载思路，面向华为昇腾 Atlas 800I/T A2（Ascend 910B1 / 910B2 / 910B2C / 910B3 / 910B4 / 910B4-1）打造的 Qwen4 QSA v3 分层混合压缩 KV Cache 引擎 + DFlash2 块扩散投机解码 + GDN RecoverSSM & Pure-Cube WY-Gram 极速验证栈。**
 
 在 **仅 2 张 Ascend 910B4（32GB）** 上即可为 **Qwen4-35B-A3B** 提供两种一键模式（同时兼容 [ljynhhzw/Qwen4-35B-A3B-w4a8](https://modelscope.cn/models/ljynhhzw/Qwen4-35B-A3B-w4a8) 量化权重与 [Qwen/Qwen4-35B-A3B](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B) 原版 BF16 权重）：

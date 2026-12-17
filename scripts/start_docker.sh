@@ -26,7 +26,9 @@
 #   MAMBA_SSM_DTYPE=auto|bfloat16
 #   DVA_OFFLOAD=1                # Set to 0 to disable DVA and run pure HBM
 #   DVA_GB=36                    # Host DRAM DVA budget per card (GiB; 24 is plenty for HYB_K4V4 6.03M!)
-#   HBM_BLOCKS=auto              # L1 HBM hot KV blocks ("auto" -> 352=~270K in extreme, 320 in balanced)
+#   HBM_BLOCKS=auto              # L1 HBM hot KV blocks ("auto": multimodal-safe 192/7.5GiB in extreme, 200/10GiB in balanced on 2x32GB)
+#   MM_MAX_PIXELS=2097152        # Cap per-image longest_edge pixels (~1448x1448, 2048 vision tokens) to prevent ViT OOM; set 0 for model default 16.7M
+#   ENABLE_PREFIX_CACHING=0|1    # Defaults to 0 when USE_REPLAYSSM=1 (avoids 768-tok align boundary corruption), 1 otherwise
 #   GDN_BLOCKS=384|512|864       # Bounded GDN HBM blocks (512 supports 128+ running reqs with RecoverSSM!)
 #   AUTO_SETUP_HUGEPAGES=1       # Auto-provision 2MB kernel HugePages when running as root
 set -euo pipefail
@@ -44,6 +46,8 @@ SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B-w4a8}"
 NPU_DEVICES="${NPU_DEVICES:-0,1}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
 QUANTIZATION="${QUANTIZATION:-ascend}"
+MM_MAX_PIXELS="${MM_MAX_PIXELS:-2097152}"
+MM_MIN_PIXELS="${MM_MIN_PIXELS:-65536}"
 DVA_OFFLOAD="${DVA_OFFLOAD:-1}"
 DVA_GB="${DVA_GB:-36}"
 HBM_BLOCKS="${HBM_BLOCKS:-auto}"
@@ -111,6 +115,9 @@ if [[ -n "${DFLASH_DIR}" ]]; then
 fi
 if [[ -f "${PLUGIN_ROOT}/qsa_dva_plugin.py" && "${USE_HOST_PLUGIN:-0}" == "1" ]]; then
   MOUNT_EXTRA+=(-v "${PLUGIN_ROOT}:/opt/qsa_dva")
+elif [[ -f "${SCRIPT_DIR}/serve_qwen4_dva.sh" ]]; then
+  # Automatically overlay updated host serve_qwen4_dva.sh so fixes take effect without re-pulling the image.
+  MOUNT_EXTRA+=(-v "${SCRIPT_DIR}/serve_qwen4_dva.sh:/opt/qsa_dva/scripts/serve_qwen4_dva.sh:ro")
 fi
 
 OPT_ENVS=()
@@ -130,6 +137,8 @@ OPT_ENVS=()
 [[ -n "${SCRATCH_ROWS:-}" ]] && OPT_ENVS+=(--env QWEN4_QSA_DVA_SCRATCH_ROWS="${SCRATCH_ROWS}")
 [[ -n "${SCRATCH_MB:-}" ]] && OPT_ENVS+=(--env QWEN4_QSA_DVA_SCRATCH_MB="${SCRATCH_MB}")
 [[ -n "${CUDAGRAPH_SIZES:-}" ]] && OPT_ENVS+=(--env QWEN4_CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES}")
+[[ -n "${ENABLE_PREFIX_CACHING:-}" ]] && OPT_ENVS+=(--env QWEN4_ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING}")
+OPT_ENVS+=(--env QWEN4_MM_MAX_PIXELS="${MM_MAX_PIXELS}" --env QWEN4_MM_MIN_PIXELS="${MM_MIN_PIXELS}")
 
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 

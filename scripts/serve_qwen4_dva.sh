@@ -35,6 +35,10 @@ SERVED_MODEL_NAME="${QWEN4_SERVED_MODEL_NAME:-Qwen4-35B-A3B-w4a8}"
 TP_SIZE="${QWEN4_TP_SIZE:-2}"
 MAX_MODEL_LEN="${QWEN4_MAX_MODEL_LEN:-1048576}"
 QUANTIZATION="${QWEN4_QUANTIZATION:-ascend}"   # "ascend" for W4A8, "none" for official BF16
+# Cap per-image pixels to 2M (~1448x1448, 2048 vision tokens) by default to prevent
+# ViT OOM during high-res / concurrent multimodal requests (set 0 to use model default 16.7M).
+MM_MAX_PIXELS="${QWEN4_MM_MAX_PIXELS:-2097152}"
+MM_MIN_PIXELS="${QWEN4_MM_MIN_PIXELS:-65536}"
 
 if [[ "${PRESET}" == "extreme" ]]; then
   MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-128}"
@@ -117,11 +121,14 @@ if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
       if [[ "${HBM_GIB}" == "32" ]]; then
         if [[ "${QUANTIZATION}" != "none" && "${TP_SIZE}" -le 2 ]]; then
           if [[ "${USE_REPLAYSSM}" == "1" ]]; then
-            QWEN4_QSA_DVA_HBM_BLOCKS=352    # 2.58 GiB/card (~270K zero-copy BF16 L1 covering 262K + ~5.76M L2 WHT-4b!)
-            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=11811160064  # 11.0 GiB
+            # Production-verified multimodal-safe defaults on 2x32GB (~3.2-5.2 GiB free HBM headroom,
+            # 24x concurrent 3000x4000 images zero OOM, ~2.38M KV pool / 1.48x 1M context, 128 seqs).
+            # Text-only peak benchmarks can explicitly override: HBM_BLOCKS=352 KV_MEMORY_BYTES=11811160064
+            QWEN4_QSA_DVA_HBM_BLOCKS=192    # 1.41 GiB/card (~147K zero-copy BF16 L1 + ~2.23M L2 WHT-4b)
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=8053063680   # 7.5 GiB
           else
-            QWEN4_QSA_DVA_HBM_BLOCKS=192    # 1.41 GiB/card (~147K zero-copy BF16 L1 + ~5.74M L2 WHT-4b)
-            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=12348030976  # 11.5 GiB
+            QWEN4_QSA_DVA_HBM_BLOCKS=192    # 1.41 GiB/card (~147K zero-copy BF16 L1)
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=9663676416   # 9.0 GiB
           fi
         elif [[ "${QUANTIZATION}" != "none" ]]; then
           QWEN4_QSA_DVA_HBM_BLOCKS=768
@@ -143,8 +150,10 @@ if [[ "${QWEN4_QSA_DVA_OFFLOAD}" == "1" ]]; then
       if [[ "${HBM_GIB}" == "32" ]]; then
         if [[ "${QUANTIZATION}" != "none" ]]; then
           if [[ "${TP_SIZE}" -le 2 ]]; then
-            QWEN4_QSA_DVA_HBM_BLOCKS=320
-            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=12348030976  # 11.5 GiB
+            # Reserve ~3.0+ GiB HBM headroom for multimodal ViT bursts (~3.57M total BF16 KV).
+            # Text-only users can still pass HBM_BLOCKS=360 KV_MEMORY_BYTES=12884901888 for max 3.74M.
+            QWEN4_QSA_DVA_HBM_BLOCKS=200
+            [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=10737418240  # 10.0 GiB
           else
             QWEN4_QSA_DVA_HBM_BLOCKS=720
             [[ "${QWEN4_QSA_DVA_KV_MEMORY_BYTES}" == "auto" ]] && QWEN4_QSA_DVA_KV_MEMORY_BYTES=17179869184  # 16.0 GiB
@@ -217,6 +226,19 @@ QWEN4_REASONING_EFFORT_MAP="${QWEN4_REASONING_EFFORT_MAP-$DEFAULT_REASONING_EFFO
 if [[ -n "${QWEN4_REASONING_EFFORT_MAP}" ]]; then
   extra_args+=(--reasoning-effort-map "${QWEN4_REASONING_EFFORT_MAP}")
 fi
+if [[ -n "${MM_MAX_PIXELS}" && "${MM_MAX_PIXELS}" != "0" ]]; then
+  mm_proc_kwargs=$(printf '{"size":{"longest_edge":%s,"shortest_edge":%s}}' "${MM_MAX_PIXELS}" "${MM_MIN_PIXELS}")
+  extra_args+=(--mm-processor-kwargs "${mm_proc_kwargs}")
+fi
+
+# Prefix caching with mamba_cache_mode=align + --use-replayssm currently corrupts GDN/PLE state
+# when decoding crosses a 768-token block boundary; default prefix caching OFF when USE_REPLAYSSM=1.
+ENABLE_PREFIX_CACHING="${QWEN4_ENABLE_PREFIX_CACHING:-$([[ "${USE_REPLAYSSM}" == "1" ]] && echo 0 || echo 1)}"
+if [[ "${ENABLE_PREFIX_CACHING}" == "1" ]]; then
+  prefix_args=(--enable-prefix-caching --mamba-cache-mode align)
+else
+  prefix_args=(--no-enable-prefix-caching --mamba-cache-mode none)
+fi
 
 if [[ -n "${CUDAGRAPH_SIZES}" ]]; then
   COMPILATION_CFG=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":%s}' "${CUDAGRAPH_SIZES}")
@@ -248,8 +270,7 @@ exec vllm serve "${MODEL_PATH}" \
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}" \
   "${mem_args[@]}" \
   --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0,"presence_penalty":0.0,"repetition_penalty":1.0}' \
-  --enable-prefix-caching \
-  --mamba-cache-mode align \
+  "${prefix_args[@]}" \
   --async-scheduling \
   --allowed-local-media-path / \
   --mm-encoder-tp-mode data \
