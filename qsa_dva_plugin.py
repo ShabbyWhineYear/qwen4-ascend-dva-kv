@@ -2254,6 +2254,145 @@ def _install_mm_encoder_cache_patch() -> None:
     )
 
 
+def _install_input_adapter_hbm_leak_fix() -> None:
+    """Prevent unbounded NPU HBM growth in Qwen4ExpPreparedInputAdapter.
+
+    Upstream vllm_ascend caches MRoPE cos/sin tensors in ``_rope_buffers`` (keyed by
+    ``num_tokens``) and LightningIndexer/GBSA metadata in ``_metadata_buffers`` (keyed
+    by ``(requests, rows, tensor_storage_signatures)``) on EVERY step, including eager
+    prefill/mixed steps (``full_graph=False, for_capture=False``).  Over hours of diverse
+    prefill lengths (``1..max_num_batched_tokens``), both dicts accumulate gigabytes of
+    orphaned NPU tensors until OOM.
+
+    Fixed-address persistent buffers are only required for ACLGraph capture
+    (``for_capture=True`` / ``prepare_dummy_inputs``) and FULL ACLGraph replay
+    (``cudagraph_mode == CUDAGraphMode.FULL``), which span only the finite set of
+    captured graph sizes.  Eager steps pass freshly computed tensors directly without
+    retaining them in ``_rope_buffers`` or ``_metadata_buffers``.
+    """
+    try:
+        import vllm_ascend.models.qwen4_exp.input_adapter as ia_mod
+        import vllm_ascend.models.qwen4_exp.model_state as ms_mod
+        from vllm.config.compilation import CUDAGraphMode
+    except ImportError:
+        return
+
+    adapter_cls = ia_mod.Qwen4ExpPreparedInputAdapter
+    if getattr(adapter_cls, "_qsa_dva_hbm_leak_fix_installed", False):
+        return
+
+    orig_prepare_attn = ms_mod.AscendQwen4ExpModelState.prepare_attn
+    orig_prepare_dummy_inputs = ms_mod.AscendQwen4ExpModelState.prepare_dummy_inputs
+    orig_persistent_metadata = adapter_cls._persistent_metadata
+
+    def patched_state_prepare_attn(self, *args, **kwargs):
+        cudagraph_mode = kwargs.get("cudagraph_mode")
+        if cudagraph_mode is None and len(args) > 1:
+            cudagraph_mode = args[1]
+        for_capture = kwargs.get("for_capture")
+        if for_capture is None and len(args) > 6:
+            for_capture = args[6]
+        is_graph_persistent = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
+        adapter = self.qsa_prepared_input_adapter
+        adapter._persist_next_positions = is_graph_persistent
+        prev_meta = getattr(adapter, "_persist_active_metadata", False)
+        adapter._persist_active_metadata = is_graph_persistent
+        try:
+            return orig_prepare_attn(self, *args, **kwargs)
+        finally:
+            adapter._persist_active_metadata = prev_meta
+
+    def patched_state_prepare_dummy_inputs(self, num_reqs: int, num_tokens: int):
+        # Called during ACLGraph capture (cudagraph_utils.create_forward_fn) before
+        # prepare_attn; must persist fixed-address RoPE buffers for captured sizes.
+        adapter = self.qsa_prepared_input_adapter
+        prev_pos = getattr(adapter, "_persist_next_positions", False)
+        adapter._persist_next_positions = True
+        try:
+            return orig_prepare_dummy_inputs(self, num_reqs, num_tokens)
+        finally:
+            adapter._persist_next_positions = prev_pos
+
+    def patched_prepare_positions(self, positions: torch.Tensor, num_tokens: int) -> None:
+        if positions.ndim == 1:
+            positions = positions[:num_tokens]
+        elif positions.ndim == 2:
+            positions = positions[:, :num_tokens]
+        else:
+            raise ValueError("QSA positions must be one- or two-dimensional")
+        persist = bool(getattr(self, "_persist_next_positions", False))
+        # Consume once so any out-of-band eager call defaults to non-persistent.
+        self._persist_next_positions = False
+        prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        for layer in self._layers:
+            if layer.layer_name.startswith("mtp."):
+                continue
+            cache = layer.rotary_emb.cos_sin_cache
+            cache_key = (
+                cache.data_ptr(),
+                tuple(positions.shape),
+                layer.q_norm.weight.dtype,
+                layer.q_norm.weight.device,
+            )
+            prepared = prepared_by_cache.get(cache_key)
+            if prepared is not None:
+                if isinstance(layer.rotary_emb, ia_mod._Qwen4ExpPreparedRotaryEmbedding):
+                    layer.rotary_emb.set_prepared_cos_sin(prepared)
+                else:
+                    layer._qsa_prepared_cos_sin = prepared
+                continue
+            safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
+            gathered = cache[safe_positions]
+            target_dtype = layer.q_norm.weight.dtype
+            if gathered.device != layer.q_norm.weight.device:
+                gathered = gathered.to(layer.q_norm.weight.device)
+            if gathered.dtype != target_dtype:
+                gathered = gathered.to(target_dtype)
+            if persist:
+                key = (cache.data_ptr(), tuple(gathered.shape), gathered.dtype, gathered.device)
+                buffer = self._rope_buffers.get(key)
+                if buffer is None:
+                    buffer = torch.empty_like(gathered)
+                    self._rope_buffers[key] = buffer
+                buffer.copy_(gathered)
+                out_tensor = buffer
+            else:
+                out_tensor = gathered
+            if isinstance(layer.rotary_emb, ia_mod._Qwen4ExpPreparedRotaryEmbedding):
+                layer.rotary_emb.set_prepared_cos_sin(out_tensor)
+            else:
+                layer._qsa_prepared_cos_sin = out_tensor
+            prepared_by_cache[cache_key] = out_tensor
+        step = int(getattr(self, "_qsa_dva_diag_steps", 0)) + 1
+        self._qsa_dva_diag_steps = step
+        if step == 500 or step % 5000 == 0:
+            try:
+                alloc_gb = torch.npu.memory_allocated() / (1024 ** 3)
+                resv_gb = torch.npu.memory_reserved() / (1024 ** 3)
+                logger.info(
+                    "[QSA-DVA] input_adapter stats (step=%d): rope_bufs=%d meta_bufs=%d "
+                    "npu_alloc=%.2fGiB npu_resv=%.2fGiB",
+                    step, len(self._rope_buffers), len(self._metadata_buffers), alloc_gb, resv_gb,
+                )
+            except Exception:
+                pass
+
+    def patched_persistent_metadata(self, signature, generated: torch.Tensor) -> torch.Tensor:
+        if not getattr(self, "_persist_active_metadata", False):
+            return generated
+        return orig_persistent_metadata(self, signature, generated)
+
+    ms_mod.AscendQwen4ExpModelState.prepare_attn = patched_state_prepare_attn
+    ms_mod.AscendQwen4ExpModelState.prepare_dummy_inputs = patched_state_prepare_dummy_inputs
+    adapter_cls.prepare_positions = patched_prepare_positions
+    adapter_cls._persistent_metadata = patched_persistent_metadata
+    adapter_cls._qsa_dva_hbm_leak_fix_installed = True
+    logger.info(
+        "Installed Qwen4ExpPreparedInputAdapter HBM leak fix "
+        "(persistent _rope_buffers/_metadata_buffers restricted to ACLGraph capture/FULL replay)"
+    )
+
+
 def install_platform() -> None:
     global _INSTALLED_PLATFORM
     if _INSTALLED_PLATFORM or not is_enabled():
@@ -2281,4 +2420,5 @@ def install_worker() -> None:
     _install_kv_zeroer_patch()
     _install_cow_copy_patch()
     _install_compiler_cache_safety_patch()
+    _install_input_adapter_hbm_leak_fix()
     logger.info("Installed Qwen4 QSA Tiered DVA v2 worker patches (AscendC SIMD compressed kernels active!)")
