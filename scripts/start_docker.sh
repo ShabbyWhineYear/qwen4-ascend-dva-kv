@@ -28,6 +28,7 @@
 #   DVA_GB=36                    # Host DRAM DVA budget per card (GiB; 24 is plenty for HYB_K4V4 6.03M!)
 #   HBM_BLOCKS=auto              # L1 HBM hot KV blocks ("auto": multimodal-safe 192/7.5GiB in extreme, 200/10GiB in balanced on 2x32GB)
 #   MM_MAX_PIXELS=2097152        # Cap per-image longest_edge pixels (~1448x1448, 2048 vision tokens) to prevent ViT OOM; set 0 for model default 16.7M
+#   MM_ENCODER_CACHE_TOKENS=32768 # Decoupled multimodal encoder cache budget (tokens; keeps per-step ViT compute at 8192 for zero extra peak HBM)
 #   ENABLE_PREFIX_CACHING=0|1    # Defaults to 0 when USE_REPLAYSSM=1 (avoids 768-tok align boundary corruption), 1 otherwise
 #   GDN_BLOCKS=384|512|864       # Bounded GDN HBM blocks (512 supports 128+ running reqs with RecoverSSM!)
 #   AUTO_SETUP_HUGEPAGES=1       # Auto-provision 2MB kernel HugePages when running as root
@@ -115,9 +116,16 @@ if [[ -n "${DFLASH_DIR}" ]]; then
 fi
 if [[ -f "${PLUGIN_ROOT}/qsa_dva_plugin.py" && "${USE_HOST_PLUGIN:-0}" == "1" ]]; then
   MOUNT_EXTRA+=(-v "${PLUGIN_ROOT}:/opt/qsa_dva")
-elif [[ -f "${SCRIPT_DIR}/serve_qwen4_dva.sh" ]]; then
-  # Automatically overlay updated host serve_qwen4_dva.sh so fixes take effect without re-pulling the image.
-  MOUNT_EXTRA+=(-v "${SCRIPT_DIR}/serve_qwen4_dva.sh:/opt/qsa_dva/scripts/serve_qwen4_dva.sh:ro")
+else
+  # Automatically overlay updated host scripts/plugin so fixes take effect without re-pulling the image.
+  if [[ -f "${SCRIPT_DIR}/serve_qwen4_dva.sh" ]]; then
+    MOUNT_EXTRA+=(-v "${SCRIPT_DIR}/serve_qwen4_dva.sh:/opt/qsa_dva/scripts/serve_qwen4_dva.sh:ro")
+  fi
+  if [[ -f "${PLUGIN_ROOT}/qsa_dva_plugin.py" ]]; then
+    MOUNT_EXTRA+=(-v "${PLUGIN_ROOT}/qsa_dva_plugin.py:/opt/qsa_dva/qsa_dva_plugin.py:ro")
+  elif [[ -f "${SCRIPT_DIR}/patches/qwen4_qsa_dva/qsa_dva_plugin.py" ]]; then
+    MOUNT_EXTRA+=(-v "${SCRIPT_DIR}/patches/qwen4_qsa_dva/qsa_dva_plugin.py:/opt/qsa_dva/qsa_dva_plugin.py:ro")
+  fi
 fi
 
 OPT_ENVS=()
@@ -139,6 +147,7 @@ OPT_ENVS=()
 [[ -n "${CUDAGRAPH_SIZES:-}" ]] && OPT_ENVS+=(--env QWEN4_CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES}")
 [[ -n "${ENABLE_PREFIX_CACHING:-}" ]] && OPT_ENVS+=(--env QWEN4_ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING}")
 OPT_ENVS+=(--env QWEN4_MM_MAX_PIXELS="${MM_MAX_PIXELS}" --env QWEN4_MM_MIN_PIXELS="${MM_MIN_PIXELS}")
+[[ -n "${MM_ENCODER_CACHE_TOKENS:-}" ]] && OPT_ENVS+=(--env QWEN4_MM_ENCODER_CACHE_TOKENS="${MM_ENCODER_CACHE_TOKENS}")
 
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 

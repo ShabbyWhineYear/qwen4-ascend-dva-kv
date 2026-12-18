@@ -165,6 +165,14 @@ def max_scratch_rows() -> int:
     return int(os.environ.get("QWEN4_QSA_DVA_SCRATCH_ROWS", "256"))
 
 
+def mm_encoder_cache_tokens() -> int:
+    raw = os.environ.get("QWEN4_MM_ENCODER_CACHE_TOKENS", "0").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 _QSA_DVA_OPS_MOD: Any = None
 
 
@@ -2213,6 +2221,39 @@ def _install_compiler_cache_safety_patch() -> None:
     ci.AscendCompiler.load = safe_load
 
 
+
+
+def _install_mm_encoder_cache_patch() -> None:
+    target_cache = mm_encoder_cache_tokens()
+    if target_cache <= 0:
+        return
+    try:
+        import vllm.v1.core.encoder_cache_manager as ecm
+    except ImportError:
+        return
+    orig_fn = getattr(ecm, "compute_mm_encoder_budget", None)
+    if orig_fn is None or getattr(orig_fn, "_qsa_dva_mm_cache_patched", False):
+        return
+
+    def patched_compute_mm_encoder_budget(scheduler_config, mm_max_toks_per_item):
+        compute_budget, cache_size = orig_fn(scheduler_config, mm_max_toks_per_item)
+        if cache_size > 0 and target_cache > cache_size:
+            cache_size = target_cache
+        return compute_budget, cache_size
+
+    patched_compute_mm_encoder_budget._qsa_dva_mm_cache_patched = True  # type: ignore[attr-defined]
+    ecm.compute_mm_encoder_budget = patched_compute_mm_encoder_budget
+    try:
+        import vllm.multimodal.encoder_budget as eb
+        eb.compute_mm_encoder_budget = patched_compute_mm_encoder_budget
+    except ImportError:
+        pass
+    logger.info(
+        "QSA Tiered v2 MM encoder cache decoupled: target encoder_cache_size=%d tokens (compute budget unchanged)",
+        target_cache,
+    )
+
+
 def install_platform() -> None:
     global _INSTALLED_PLATFORM
     if _INSTALLED_PLATFORM or not is_enabled():
@@ -2221,6 +2262,7 @@ def install_platform() -> None:
     _install_cache_config_patch()
     _install_coordinator_patch()
     _install_qwen4_reasoning_effort_patch()
+    _install_mm_encoder_cache_patch()
     mode_name, _, _ = kv_mode_chunk_bytes()
     logger.info(
         "Installed Qwen4 QSA Tiered DVA v2 platform patches (mode=%s, GB=%.1f, L1=%d, GDN=%d, DraftSWA=%d)",
